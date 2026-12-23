@@ -50,7 +50,7 @@ fn env<T: std::str::FromStr>(key: &str, default: T) -> Result<T> {
 
 fn metrics() -> Result<SdkMeterProvider> {
     let mut builder = SdkMeterProvider::builder()
-        .with_resource(Resource::builder().with_service_name("memo").build());
+        .with_resource(Resource::builder().with_service_name("probe").build());
     if std::env::var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_some()
         || std::env::var_os("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT").is_some()
     {
@@ -70,26 +70,26 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let provider = metrics()?;
-    let policy = match env("MEMO_POOL_POLICY", "round_robin".to_owned())?.as_str() {
+    let policy = match env("PROBE_POOL_POLICY", "round_robin".to_owned())?.as_str() {
         "round_robin" => Policy::RoundRobin,
         "least_used" => Policy::LeastUsed,
-        _ => anyhow::bail!("MEMO_POOL_POLICY must be round_robin or least_used"),
+        _ => anyhow::bail!("PROBE_POOL_POLICY must be round_robin or least_used"),
     };
-    let ttl = env("MEMO_CURSOR_TTL_SECONDS", 60_u64)?;
-    let capacity = env("MEMO_CURSOR_CAPACITY", 128_usize)?;
+    let ttl = env("PROBE_CURSOR_TTL_SECONDS", 60_u64)?;
+    let capacity = env("PROBE_CURSOR_CAPACITY", 128_usize)?;
     ensure!(
         ttl > 0 && capacity > 0,
         "cursor TTL and capacity must be positive"
     );
     let app = Arc::new(App {
         pool: EnginePool::new(
-            env("MEMO_POOL_SIZE", 3_usize)?,
+            env("PROBE_POOL_SIZE", 3_usize)?,
             policy,
             Catalogs::load().await?,
         )?,
         cursors: Cursors::new(Duration::from_secs(ttl), capacity),
-        inline_rows: env("MEMO_INLINE_ROWS", 1000_usize)?,
-        inline_bytes: env("MEMO_INLINE_BYTES", 1024 * 1024_usize)?,
+        inline_rows: env("PROBE_INLINE_ROWS", 1000_usize)?,
+        inline_bytes: env("PROBE_INLINE_BYTES", 1024 * 1024_usize)?,
     });
     let cleanup = app.clone();
     let janitor = tokio::spawn(async move {
@@ -99,12 +99,12 @@ async fn main() -> Result<()> {
             cleanup.cursors.expire();
         }
     });
-    let http_addr: SocketAddr = env("MEMO_HTTP_ADDR", "127.0.0.1:8080".parse()?)?;
-    let flight_addr: SocketAddr = env("MEMO_FLIGHT_ADDR", "127.0.0.1:50051".parse()?)?;
+    let http_addr: SocketAddr = env("PROBE_HTTP_ADDR", "127.0.0.1:8080".parse()?)?;
+    let flight_addr: SocketAddr = env("PROBE_FLIGHT_ADDR", "127.0.0.1:50051".parse()?)?;
     let listener = TcpListener::bind(http_addr)
         .await
         .context("bind HTTP listener")?;
-    tracing::info!(%http_addr, %flight_addr, "Memo listening");
+    tracing::info!(%http_addr, %flight_addr, "Probe listening");
     let http = axum::serve(listener, http::router(app.clone()));
     let flight = tonic::transport::Server::builder()
         .add_service(FlightServiceServer::new(flight::Flight(app)))

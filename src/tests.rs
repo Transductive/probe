@@ -145,7 +145,7 @@ async fn query_inline_and_read_only() {
         "SELECT 1; SELECT 2",
         "SET datafusion.execution.batch_size = 1",
         "INSERT INTO bad VALUES (1)",
-        "COPY (SELECT 1) TO '/tmp/memo-test.csv'",
+        "COPY (SELECT 1) TO '/tmp/probe-test.csv'",
     ] {
         let response = post(&router, "/v1/query", query(sql)).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{sql}");

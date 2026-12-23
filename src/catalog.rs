@@ -37,7 +37,7 @@ pub struct Catalogs {
 
 impl Catalogs {
     pub async fn load() -> Result<Self> {
-        let configs: Vec<CatalogConfig> = match std::env::var("MEMO_CATALOG_CONFIG") {
+        let configs: Vec<CatalogConfig> = match std::env::var("PROBE_CATALOG_CONFIG") {
             Ok(path) => serde_json::from_str(&std::fs::read_to_string(path)?)?,
             Err(std::env::VarError::NotPresent) => Vec::new(),
             Err(error) => return Err(error.into()),

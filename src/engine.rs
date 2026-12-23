@@ -64,26 +64,26 @@ struct Metrics {
 
 impl Metrics {
     fn new() -> Self {
-        let meter = opentelemetry::global::meter("memo");
+        let meter = opentelemetry::global::meter("probe");
         Self {
-            active: meter.i64_up_down_counter("memo.query.active").build(),
-            queries: meter.u64_counter("memo.query.completed").build(),
+            active: meter.i64_up_down_counter("probe.query.active").build(),
+            queries: meter.u64_counter("probe.query.completed").build(),
             duration: meter
-                .f64_histogram("memo.query.duration")
+                .f64_histogram("probe.query.duration")
                 .with_unit("s")
                 .build(),
             planning: meter
-                .f64_histogram("memo.query.planning.duration")
+                .f64_histogram("probe.query.planning.duration")
                 .with_unit("s")
                 .build(),
             first_batch: meter
-                .f64_histogram("memo.query.first_batch.duration")
+                .f64_histogram("probe.query.first_batch.duration")
                 .with_unit("s")
                 .build(),
-            rows: meter.u64_counter("memo.query.rows").build(),
-            batches: meter.u64_counter("memo.query.batches").build(),
+            rows: meter.u64_counter("probe.query.rows").build(),
+            batches: meter.u64_counter("probe.query.batches").build(),
             bytes: meter
-                .u64_counter("memo.query.arrow_bytes")
+                .u64_counter("probe.query.arrow_bytes")
                 .with_unit("By")
                 .build(),
         }
