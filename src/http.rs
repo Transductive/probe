@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use async_graphql::{EmptyMutation, EmptySubscription, Object, Schema, SimpleObject};
+use async_graphql::{EmptyMutation, Object, Schema, SimpleObject, Subscription};
+use async_graphql_axum::GraphQLSubscription;
 use axum::{
     Json, Router,
     body::Body,
@@ -88,7 +89,7 @@ impl ResultEnvelope {
     }
 }
 
-type GraphSchema = Schema<ReadQueries, EmptyMutation, EmptySubscription>;
+type GraphSchema = Schema<ReadQueries, EmptyMutation, ReadSubscriptions>;
 
 struct ReadQueries;
 
@@ -122,10 +123,43 @@ impl ReadQueries {
     }
 }
 
+#[derive(SimpleObject)]
+struct ResultBatch {
+    columns: Vec<Column>,
+    rows: Vec<async_graphql::Json<Value>>,
+}
+
+struct ReadSubscriptions;
+
+#[Subscription]
+impl ReadSubscriptions {
+    async fn sql_batches(
+        &self,
+        ctx: &async_graphql::Context<'_>,
+        catalog: String,
+        database: String,
+        sql: String,
+    ) -> impl futures::Stream<Item = async_graphql::Result<ResultBatch>> {
+        let app = ctx.data::<Arc<App>>().cloned();
+        async_stream::try_stream! {
+            let app = app?;
+            let mut stream = app.pool.execute(QueryRequest { catalog, database, sql }, "graphql_subscription")
+                .await.map_err(|err| async_graphql::Error::new(err.to_string()))?;
+            let schema = columns(&stream.schema());
+            while let Some(batch) = stream.next().await {
+                let batch = batch.map_err(|err| async_graphql::Error::new(err.to_string()))?;
+                let rows = json_rows(&batch).map_err(|err| async_graphql::Error::new(err.to_string()))?;
+                yield ResultBatch { columns: schema.clone(), rows: rows.into_iter().map(async_graphql::Json).collect() };
+            }
+        }
+    }
+}
+
 pub fn router(app: Arc<App>) -> Router {
-    let schema = Schema::build(ReadQueries, EmptyMutation, EmptySubscription)
+    let schema = Schema::build(ReadQueries, EmptyMutation, ReadSubscriptions)
         .data(app.clone())
         .finish();
+    let subscriptions = GraphQLSubscription::new(schema.clone());
     Router::new()
         .route("/health", get(|| async { StatusCode::OK }))
         .route("/v1/query", post(submit))
@@ -136,7 +170,8 @@ pub fn router(app: Arc<App>) -> Router {
             post(move |Json(request): Json<async_graphql::Request>| {
                 let schema: GraphSchema = schema.clone();
                 async move { Json(schema.execute(request).await) }
-            }),
+            })
+            .get_service(subscriptions),
         )
         .with_state(app)
 }

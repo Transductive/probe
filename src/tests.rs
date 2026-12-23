@@ -10,8 +10,12 @@ use axum::{
     http::{Request, StatusCode},
 };
 use datafusion::arrow::ipc::reader::StreamReader;
-use futures::TryStreamExt;
+use futures::{SinkExt, StreamExt, TryStreamExt};
 use serde_json::{Value, json};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
 use tower::ServiceExt;
 
 use crate::{
@@ -59,6 +63,69 @@ async fn get(router: &Router, url: &str) -> axum::response::Response {
 
 async fn body(response: axum::response::Response) -> bytes::Bytes {
     to_bytes(response.into_body(), 1024 * 1024).await.unwrap()
+}
+
+#[tokio::test]
+async fn graphql_subscription_streams_batches_and_rejects_writes() {
+    let router = http::router(app(Policy::RoundRobin).await);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server_router = router.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, server_router).await.unwrap() });
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut request = format!("ws://{address}/graphql").into_client_request().unwrap();
+        request.headers_mut().insert("sec-websocket-protocol", "graphql-transport-ws".parse().unwrap());
+        let (mut socket, upgrade) = connect_async(request).await.unwrap();
+        assert_eq!(upgrade.headers()["sec-websocket-protocol"], "graphql-transport-ws");
+        socket.send(Message::Text(json!({"type":"connection_init"}).to_string().into())).await.unwrap();
+        let ack: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(ack["type"], "connection_ack");
+
+        let query = "subscription($sql: String!) { sqlBatches(catalog: \"local\", database: \"public\", sql: $sql) { columns { name } rows } }";
+        socket.send(Message::Text(json!({"id":"read", "type":"subscribe", "payload":{"query":query,"variables":{"sql":"SELECT n FROM generate_series(1, 20000) AS t(n)"}}}).to_string().into())).await.unwrap();
+        let mut batch_count = 0;
+        let mut row_count = 0;
+        loop {
+            let message: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            if message["type"] == "complete" { break; }
+            assert_eq!(message["type"], "next", "{message}");
+            let batch = &message["payload"]["data"]["sqlBatches"];
+            assert_eq!(batch["columns"][0]["name"], "n", "{message}");
+            let rows = batch["rows"].as_array().unwrap();
+            for row in rows {
+                row_count += 1;
+                assert_eq!(row["n"], row_count);
+            }
+            batch_count += 1;
+        }
+        assert!(batch_count > 1);
+        assert_eq!(row_count, 20000);
+
+        socket.send(Message::Text(json!({"id":"write", "type":"subscribe", "payload":{"query":query,"variables":{"sql":"CREATE TABLE forbidden AS SELECT 1"}}}).to_string().into())).await.unwrap();
+        let rejected: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert!(rejected["payload"]["errors"][0]["message"].as_str().unwrap().contains("read-only"), "{rejected}");
+
+        socket.send(Message::Text(json!({"id":"cancel", "type":"subscribe", "payload":{"query":query,"variables":{"sql":"SELECT n FROM generate_series(1, 10000000) AS t(n)"}}}).to_string().into())).await.unwrap();
+        loop {
+            let message: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            if message["id"] == "cancel" {
+                assert_eq!(message["type"], "next", "{message}");
+                break;
+            }
+        }
+        let load: Value = serde_json::from_slice(&body(get(&router, "/v1/engines").await).await).unwrap();
+        assert!(load["engines"].as_array().unwrap().iter().any(|engine| engine["active_queries"] == 1));
+        socket.send(Message::Text(json!({"id":"cancel", "type":"complete"}).to_string().into())).await.unwrap();
+        socket.close(None).await.unwrap();
+        drop(socket);
+        loop {
+            let load: Value = serde_json::from_slice(&body(get(&router, "/v1/engines").await).await).unwrap();
+            if load["engines"].as_array().unwrap().iter().all(|engine| engine["active_queries"] == 0) { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    server.abort();
 }
 
 #[tokio::test]

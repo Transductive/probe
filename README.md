@@ -74,6 +74,19 @@ query {
 }
 ```
 
+For streaming reads, open `ws://localhost:8080/graphql` using the GraphQL WebSocket subprotocol `graphql-transport-ws` and subscribe to `sqlBatches`.
+
+```graphql
+subscription {
+  sqlBatches(catalog: "local", database: "public", sql: "SELECT n FROM generate_series(1, 20000) AS t(n)") {
+    columns { name dataType nullable }
+    rows
+  }
+}
+```
+
+Each subscription event contains one DataFusion record batch encoded as JSON rows, with its column schema. The subscription reads the original batch iterator directly, without the inline response threshold or a cursor. It completes when the query finishes, and unsubscribing or disconnecting releases the active query. Mutations and SQL writes are rejected.
+
 ## Configuration
 
 | Environment variable | Default | Purpose |
