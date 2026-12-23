@@ -1,0 +1,393 @@
+{
+  "uid": "probe-query-engine",
+  "title": "Probe query engine",
+  "tags": [
+    "probe",
+    "datafusion"
+  ],
+  "schemaVersion": 39,
+  "version": 2,
+  "refresh": "5s",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "timezone": "browser",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Active queries by engine",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "probe-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 8,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (engine_id) (probe_query_active)",
+          "legendFormat": "engine {{engine_id}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "probe-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Admission queue depth",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "probe-prometheus"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 0,
+        "w": 8,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(probe_query_queue_depth) or vector(0)",
+          "legendFormat": "queued",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "probe-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Completed queries per second",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "probe-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (outcome) (rate(probe_query_completed_total[1m]))",
+          "legendFormat": "{{outcome}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "probe-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Rejected queries per second",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "probe-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (transport, reason) (rate(probe_query_queue_rejected_total[1m])) or vector(0)",
+          "legendFormat": "{{transport}} {{reason}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "probe-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Query latency p95",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "probe-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, transport) (rate(probe_query_duration_seconds_bucket[1m])))",
+          "legendFormat": "{{transport}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "probe-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Admission wait p95",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "probe-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, transport) (rate(probe_query_queue_wait_duration_seconds_bucket[1m])))",
+          "legendFormat": "{{transport}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "probe-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Time to first batch p95",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "probe-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, transport) (rate(probe_query_first_batch_duration_seconds_bucket[1m])))",
+          "legendFormat": "{{transport}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "probe-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Rows per second",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "probe-prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (transport) (rate(probe_query_rows_total[1m]))",
+          "legendFormat": "{{transport}}",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "probe-prometheus"
+          }
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Probe logs",
+      "type": "logs",
+      "datasource": {
+        "type": "loki",
+        "uid": "probe-loki"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 24,
+        "h": 12
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{service_name=\"probe\"}",
+          "queryType": "range",
+          "datasource": {
+            "type": "loki",
+            "uid": "probe-loki"
+          }
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "showLabels": false,
+        "wrapLogMessage": true,
+        "sortOrder": "Descending"
+      }
+    },
+    {
+      "gridPos": {
+        "x": 8,
+        "w": 8,
+        "y": 0,
+        "h": 8
+      },
+      "title": "Engine saturation",
+      "options": {
+        "legend": {
+          "placement": "bottom",
+          "displayMode": "list"
+        }
+      },
+      "type": "timeseries",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (engine_id) (probe_engine_saturation)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "probe-prometheus"
+          },
+          "legendFormat": "engine {{engine_id}}"
+        }
+      ],
+      "id": 10,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "probe-prometheus"
+      }
+    }
+  ]
+}

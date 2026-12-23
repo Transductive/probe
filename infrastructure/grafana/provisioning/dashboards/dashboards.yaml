@@ -1,0 +1,9 @@
+apiVersion: 1
+
+providers:
+  - name: Probe
+    type: file
+    folder: Probe
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards

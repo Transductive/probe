@@ -1,0 +1,80 @@
+name: probe
+
+services:
+  probe:
+    build:
+      context: ..
+      dockerfile: infrastructure/Dockerfile
+    environment:
+      PROBE_HTTP_ADDR: 0.0.0.0:8080
+      PROBE_FLIGHT_ADDR: 0.0.0.0:50051
+      PROBE_POOL_SIZE: ${PROBE_POOL_SIZE:-3}
+      PROBE_ADMISSION_ENABLED: ${PROBE_ADMISSION_ENABLED:-true}
+      PROBE_ENGINE_CONCURRENCY: ${PROBE_ENGINE_CONCURRENCY:-1}
+      PROBE_QUEUE_CAPACITY: ${PROBE_QUEUE_CAPACITY:-64}
+      PROBE_SATURATION_POLICY: ${PROBE_SATURATION_POLICY:-queue}
+      PROBE_QUEUE_DEADLINE_MS: ${PROBE_QUEUE_DEADLINE_MS:-30000}
+      PROBE_POOL_POLICY: ${PROBE_POOL_POLICY:-round_robin}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://collector:4317
+      OTEL_METRIC_EXPORT_INTERVAL: 5000
+      RUST_LOG: ${PROBE_LOG_FILTER:-warn,probe=info}
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:50051:50051"
+    depends_on:
+      - collector
+    stop_signal: SIGINT
+
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+    depends_on:
+      - loki
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+    volumes:
+      - ./prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      - collector
+
+  loki:
+    image: grafana/loki:3.7.11
+    command: ["-config.file=/etc/loki/config.yaml"]
+    volumes:
+      - ./loki.yaml:/etc/loki/config.yaml:ro
+      - loki-data:/loki
+    ports:
+      - "127.0.0.1:3100:3100"
+
+  grafana:
+    image: grafana/grafana:13.3.3
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+      - loki
+
+volumes:
+  prometheus-data:
+  loki-data:
+  grafana-data:

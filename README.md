@@ -95,14 +95,37 @@ Each subscription event contains one DataFusion record batch encoded as JSON row
 | `PROBE_FLIGHT_ADDR` | `127.0.0.1:50051` | Flight gRPC listener |
 | `PROBE_POOL_SIZE` | `3` | DataFusion execution engines |
 | `PROBE_POOL_POLICY` | `round_robin` | `round_robin` or `least_used` (fewest active queries) |
+| `PROBE_ADMISSION_ENABLED` | `true` | Enable admission control and engine concurrency limits |
+| `PROBE_ENGINE_CONCURRENCY` | `1` | Maximum active queries on each engine |
+| `PROBE_QUEUE_CAPACITY` | `64` | Maximum queries waiting for admission across the pool |
+| `PROBE_SATURATION_POLICY` | `queue` | `queue`, `reject`, or `queue_with_deadline` when all engines are saturated |
+| `PROBE_QUEUE_DEADLINE_MS` | `30000` | Maximum wait for `queue_with_deadline` |
 | `PROBE_CATALOG_CONFIG` | unset | Path to server-side catalog JSON |
 | `PROBE_INLINE_ROWS` | `1000` | Inline row limit |
 | `PROBE_INLINE_BYTES` | `1048576` | Inline Arrow memory and JSON size limit |
 | `PROBE_CURSOR_TTL_SECONDS` | `60` | Time allowed to claim a cursor |
 | `PROBE_CURSOR_CAPACITY` | `128` | Maximum outstanding cursors |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP gRPC metrics collector endpoint |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | OTLP gRPC metrics and logs collector endpoint |
 
 The OpenTelemetry instruments track active and completed queries, execution duration, planning duration, time to first batch, rows, batches, and Arrow byte counts. Metrics have engine and transport attributes, and completed queries distinguish success, error, and cancellation. Each engine owns its runtime resources and receives isolated query session configuration.
+
+With admission enabled, HTTP, GraphQL, and Flight share a bounded FIFO queue. An engine is saturated when its active queries reach `PROBE_ENGINE_CONCURRENCY`. With the default three engines and concurrency of one, up to three queries execute at once and 64 can wait. Routing selects engines with capacity. An execution slot is held until the batch stream finishes, is dropped, or its unclaimed cursor expires.
+
+When all engines are saturated, `queue` waits for capacity, `reject` fails immediately, and `queue_with_deadline` waits up to `PROBE_QUEUE_DEADLINE_MS`. Disabling admission allows the routing policy to dispatch directly to engines. An admission rejection returns HTTP `429`, Flight `RESOURCE_EXHAUSTED`, or the GraphQL `RESOURCE_EXHAUSTED` error code. The engine status endpoint includes queue occupancy, saturation, and rejection counts. Metrics track engine saturation as active queries divided by the concurrency limit, and admission depth, wait time, and rejected requests by reason separately from execution time.
+
+## Local observability
+
+From the repository root:
+
+```sh
+docker compose -f infrastructure/compose.yaml up -d --build
+```
+
+The stack starts Probe, an OpenTelemetry Collector, Prometheus, Loki, and Grafana. Open the [Probe dashboard](http://localhost:3000/d/probe-query-engine/probe-query-engine) for query throughput, latency, queue depth, admission wait, engine activity, and logs. Prometheus is available at `http://localhost:9090`, and Loki at `http://localhost:3100`. All host ports bind to loopback.
+
+The Dockerized service uses the built-in local catalog. To run Probe on the host with a custom Iceberg catalog configuration, start only the infrastructure services using `docker compose -f infrastructure/compose.yaml up -d collector prometheus loki grafana` and set `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317` when launching Probe. Structured Probe events are sent to Loki via OTLP and console output remains available. Grafana provisions both datasources automatically.
+
+Stop the stack with `docker compose -f infrastructure/compose.yaml down`. Prometheus, Loki, and Grafana data persist in named volumes.
 
 ## Tests
 

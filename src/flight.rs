@@ -10,7 +10,11 @@ use datafusion::arrow::ipc::writer::IpcWriteOptions;
 use futures::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::{App, engine::QueryRequest, results::Batches};
+use crate::{
+    App,
+    engine::{AdmissionRejected, QueryRequest},
+    results::Batches,
+};
 
 type FlightStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
@@ -24,6 +28,14 @@ fn query(descriptor: &FlightDescriptor) -> Result<QueryRequest, Status> {
     }
     serde_json::from_slice(&descriptor.cmd)
         .map_err(|error| Status::invalid_argument(error.to_string()))
+}
+
+fn query_error(error: anyhow::Error) -> Status {
+    if error.is::<AdmissionRejected>() {
+        Status::resource_exhausted(error.to_string())
+    } else {
+        Status::invalid_argument(error.to_string())
+    }
 }
 
 #[tonic::async_trait]
@@ -46,7 +58,7 @@ impl FlightService for Flight {
             .pool
             .execute(query(&descriptor)?, "flight")
             .await
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            .map_err(query_error)?;
         let batches = Batches::new(stream);
         let info = FlightInfo::new()
             .try_with_schema(&batches.schema())
@@ -98,7 +110,7 @@ impl FlightService for Flight {
             .pool
             .execute(query(request.get_ref())?, "flight")
             .await
-            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            .map_err(query_error)?;
         let schema = stream.schema();
         let result = SchemaResult::try_from(SchemaAsIpc::new(&schema, &IpcWriteOptions::default()))
             .map_err(|error| Status::internal(error.to_string()))?;

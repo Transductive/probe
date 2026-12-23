@@ -21,7 +21,7 @@ use tower::ServiceExt;
 use crate::{
     App,
     catalog::Catalogs,
-    engine::{EnginePool, Policy},
+    engine::{AdmissionConfig, AdmissionRejected, EnginePool, Policy, SaturationPolicy},
     flight::Flight,
     http,
     results::Cursors,
@@ -29,7 +29,13 @@ use crate::{
 
 async fn app(policy: Policy) -> Arc<App> {
     Arc::new(App {
-        pool: EnginePool::new(3, policy, Catalogs::load().await.unwrap()).unwrap(),
+        pool: EnginePool::new(
+            3,
+            policy,
+            Catalogs::load().await.unwrap(),
+            AdmissionConfig::default(),
+        )
+        .unwrap(),
         cursors: Cursors::new(Duration::from_secs(60), 16),
         inline_rows: 2,
         inline_bytes: 1024 * 1024,
@@ -63,6 +69,124 @@ async fn get(router: &Router, url: &str) -> axum::response::Response {
 
 async fn body(response: axum::response::Response) -> bytes::Bytes {
     to_bytes(response.into_body(), 1024 * 1024).await.unwrap()
+}
+
+#[tokio::test]
+async fn bounded_admission_rejects_overflow_and_releases_on_cancel() {
+    let app = Arc::new(App {
+        pool: EnginePool::new(
+            1,
+            Policy::RoundRobin,
+            Catalogs::load().await.unwrap(),
+            AdmissionConfig {
+                queue_capacity: 1,
+                ..AdmissionConfig::default()
+            },
+        )
+        .unwrap(),
+        cursors: Cursors::new(Duration::from_secs(60), 16),
+        inline_rows: 2,
+        inline_bytes: 1024 * 1024,
+    });
+    let router = http::router(app);
+    let response = post(
+        &router,
+        "/v1/query",
+        query("SELECT * FROM generate_series(1, 3)"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    let url = result["cursor_url"].as_str().unwrap();
+
+    let queued_router = router.clone();
+    let queued =
+        tokio::spawn(
+            async move { post(&queued_router, "/v1/query", query("SELECT 2 AS n")).await },
+        );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let load: Value =
+                serde_json::from_slice(&body(get(&router, "/v1/engines").await).await).unwrap();
+            if load["admission"]["queued"] == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        post(&router, "/v1/query", query("SELECT 3 AS n"))
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    queued.abort();
+    assert!(queued.await.unwrap_err().is_cancelled());
+
+    let queued_router = router.clone();
+    let queued =
+        tokio::spawn(
+            async move { post(&queued_router, "/v1/query", query("SELECT 4 AS n")).await },
+        );
+    body(get(&router, url).await).await;
+    let response = tokio::time::timeout(Duration::from_secs(3), queued)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let load: Value =
+        serde_json::from_slice(&body(get(&router, "/v1/engines").await).await).unwrap();
+    assert_eq!(load["admission"]["queued"], 0);
+    assert_eq!(load["admission"]["rejected"], 1);
+    assert_eq!(load["engines"][0]["active_queries"], 0);
+}
+
+#[tokio::test]
+async fn admission_toggle_and_saturation_policies() {
+    for (enabled, saturation_policy) in [
+        (false, SaturationPolicy::Reject),
+        (true, SaturationPolicy::Reject),
+        (true, SaturationPolicy::QueueWithDeadline),
+    ] {
+        let pool = EnginePool::new(
+            1,
+            Policy::LeastUsed,
+            Catalogs::load().await.unwrap(),
+            AdmissionConfig {
+                enabled,
+                saturation_policy,
+                queue_deadline: Duration::from_millis(20),
+                ..AdmissionConfig::default()
+            },
+        )
+        .unwrap();
+        let first = pool
+            .execute(serde_json::from_value(query("SELECT 1")).unwrap(), "http")
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            pool.execute(serde_json::from_value(query("SELECT 2")).unwrap(), "http"),
+        )
+        .await
+        .unwrap();
+        if !enabled {
+            assert!(result.is_ok());
+        } else {
+            let error = result.err().expect("saturated engine must reject");
+            let reason = error.downcast_ref::<AdmissionRejected>().unwrap();
+            match saturation_policy {
+                SaturationPolicy::Reject => assert!(matches!(reason, AdmissionRejected::Saturated)),
+                SaturationPolicy::QueueWithDeadline => {
+                    assert!(matches!(reason, AdmissionRejected::Deadline))
+                }
+                SaturationPolicy::Queue => unreachable!(),
+            }
+        }
+        drop(first);
+    }
 }
 
 #[tokio::test]

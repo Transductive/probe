@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use async_graphql::{EmptyMutation, Object, Schema, SimpleObject, Subscription};
+use async_graphql::{EmptyMutation, ErrorExtensions, Object, Schema, SimpleObject, Subscription};
 use async_graphql_axum::GraphQLSubscription;
 use axum::{
     Json, Router,
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::{
     App,
-    engine::QueryRequest,
+    engine::{AdmissionRejected, QueryRequest},
     results::{Batches, Column, Preview, columns, json_rows, ndjson},
 };
 
@@ -91,6 +91,16 @@ impl ResultEnvelope {
 
 type GraphSchema = Schema<ReadQueries, EmptyMutation, ReadSubscriptions>;
 
+fn graphql_query_error(error: anyhow::Error) -> async_graphql::Error {
+    let full = error.is::<AdmissionRejected>();
+    let error = async_graphql::Error::new(error.to_string());
+    if full {
+        error.extend_with(|_, extensions| extensions.set("code", "RESOURCE_EXHAUSTED"))
+    } else {
+        error
+    }
+}
+
 struct ReadQueries;
 
 #[Object]
@@ -114,7 +124,7 @@ impl ReadQueries {
                 true,
             )
             .await
-            .map_err(|err| async_graphql::Error::new(err.to_string()))?;
+            .map_err(graphql_query_error)?;
         match preview {
             Preview::Inline(batches) => ResultEnvelope::inline(batches).await,
             Preview::Cursor(batches) => ResultEnvelope::cursor(app, batches, Format::Json),
@@ -144,7 +154,7 @@ impl ReadSubscriptions {
         async_stream::try_stream! {
             let app = app?;
             let mut stream = app.pool.execute(QueryRequest { catalog, database, sql }, "graphql_subscription")
-                .await.map_err(|err| async_graphql::Error::new(err.to_string()))?;
+                .await.map_err(graphql_query_error)?;
             let schema = columns(&stream.schema());
             while let Some(batch) = stream.next().await {
                 let batch = batch.map_err(|err| async_graphql::Error::new(err.to_string()))?;
@@ -186,7 +196,14 @@ async fn submit(State(app): State<Arc<App>>, Json(request): Json<Submission>) ->
         .await
     {
         Ok(preview) => preview,
-        Err(error) => return failure(StatusCode::BAD_REQUEST, error),
+        Err(error) => {
+            let status = if error.is::<AdmissionRejected>() {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return failure(status, error);
+        }
     };
     match preview {
         Preview::Inline(batches) => match request.response_type {
@@ -221,7 +238,9 @@ async fn cursor(
 }
 
 async fn load(State(app): State<Arc<App>>) -> Json<Value> {
-    Json(json!({"policy": app.pool.policy(), "engines": app.pool.loads()}))
+    Json(
+        json!({"policy": app.pool.policy(), "engines": app.pool.loads(), "admission": app.pool.admission_load()}),
+    )
 }
 
 fn failure(status: StatusCode, error: anyhow::Error) -> Response {

@@ -10,11 +10,13 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use arrow_flight::flight_service_server::FlightServiceServer;
-use opentelemetry_sdk::{Resource, metrics::SdkMeterProvider};
+use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
+use opentelemetry_sdk::{Resource, logs::SdkLoggerProvider, metrics::SdkMeterProvider};
 use tokio::net::TcpListener;
+use tracing_subscriber::{filter::filter_fn, prelude::*};
 
 use catalog::Catalogs;
-use engine::{EnginePool, Policy, QueryRequest};
+use engine::{AdmissionConfig, EnginePool, Policy, QueryRequest, SaturationPolicy};
 use results::{Batches, Cursors, Preview};
 
 pub struct App {
@@ -64,11 +66,42 @@ fn metrics() -> Result<SdkMeterProvider> {
     Ok(provider)
 }
 
+fn logging() -> Result<Option<SdkLoggerProvider>> {
+    let provider = if std::env::var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_some()
+        || std::env::var_os("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT").is_some()
+    {
+        Some(
+            SdkLoggerProvider::builder()
+                .with_resource(Resource::builder().with_service_name("probe").build())
+                .with_batch_exporter(
+                    opentelemetry_otlp::LogExporter::builder()
+                        .with_tonic()
+                        .build()?,
+                )
+                .build(),
+        )
+    } else {
+        None
+    };
+    // Only forward Probe events to avoid feedback from the OTLP exporter itself.
+    let otel = provider.as_ref().map(|provider| {
+        OpenTelemetryTracingBridge::new(provider)
+            .with_filter(filter_fn(|metadata| metadata.target().starts_with("probe")))
+    });
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with(tracing_subscriber::fmt::layer())
+        .with(otel)
+        .init();
+    Ok(provider)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+    let logger = logging()?;
     let provider = metrics()?;
     let policy = match env("PROBE_POOL_POLICY", "round_robin".to_owned())?.as_str() {
         "round_robin" => Policy::RoundRobin,
@@ -77,6 +110,19 @@ async fn main() -> Result<()> {
     };
     let ttl = env("PROBE_CURSOR_TTL_SECONDS", 60_u64)?;
     let capacity = env("PROBE_CURSOR_CAPACITY", 128_usize)?;
+    let saturation_policy = match env("PROBE_SATURATION_POLICY", "queue".to_owned())?.as_str() {
+        "queue" => SaturationPolicy::Queue,
+        "reject" => SaturationPolicy::Reject,
+        "queue_with_deadline" => SaturationPolicy::QueueWithDeadline,
+        _ => anyhow::bail!("PROBE_SATURATION_POLICY must be queue, reject, or queue_with_deadline"),
+    };
+    let admission = AdmissionConfig {
+        enabled: env("PROBE_ADMISSION_ENABLED", true)?,
+        concurrency_per_engine: env("PROBE_ENGINE_CONCURRENCY", 1_usize)?,
+        queue_capacity: env("PROBE_QUEUE_CAPACITY", 64_usize)?,
+        saturation_policy,
+        queue_deadline: Duration::from_millis(env("PROBE_QUEUE_DEADLINE_MS", 30_000_u64)?),
+    };
     ensure!(
         ttl > 0 && capacity > 0,
         "cursor TTL and capacity must be positive"
@@ -86,6 +132,7 @@ async fn main() -> Result<()> {
             env("PROBE_POOL_SIZE", 3_usize)?,
             policy,
             Catalogs::load().await?,
+            admission,
         )?,
         cursors: Cursors::new(Duration::from_secs(ttl), capacity),
         inline_rows: env("PROBE_INLINE_ROWS", 1000_usize)?,
@@ -116,5 +163,8 @@ async fn main() -> Result<()> {
     };
     janitor.abort();
     provider.shutdown()?;
+    if let Some(logger) = logger {
+        logger.shutdown()?;
+    }
     result
 }
