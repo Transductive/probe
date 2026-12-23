@@ -32,6 +32,10 @@ struct CatalogConfig {
 }
 
 pub struct Catalogs {
+    configs: Vec<CatalogConfig>,
+}
+
+pub struct CatalogClients {
     catalogs: HashMap<String, Arc<dyn Catalog>>,
 }
 
@@ -42,33 +46,42 @@ impl Catalogs {
             Err(std::env::VarError::NotPresent) => Vec::new(),
             Err(error) => return Err(error.into()),
         };
-        let mut catalogs = HashMap::new();
-        for config in configs {
+        let mut names = std::collections::HashSet::new();
+        for config in &configs {
             anyhow::ensure!(
-                config.name != "local" && !catalogs.contains_key(&config.name),
+                config.name != "local" && names.insert(&config.name),
                 "duplicate or reserved catalog name: {}",
                 config.name
             );
+        }
+        Ok(Self { configs })
+    }
+
+    pub async fn connect(&self) -> Result<CatalogClients> {
+        let mut catalogs = HashMap::new();
+        for config in &self.configs {
             let storage = Arc::new(OpenDalResolvingStorageFactory::default());
             let catalog: Arc<dyn Catalog> = match config.kind {
                 Kind::Rest => Arc::new(
                     RestCatalogBuilder::default()
                         .with_storage_factory(storage)
-                        .load(&config.name, config.properties)
+                        .load(&config.name, config.properties.clone())
                         .await?,
                 ),
                 Kind::Glue => Arc::new(
                     GlueCatalogBuilder::default()
                         .with_storage_factory(storage)
-                        .load(&config.name, config.properties)
+                        .load(&config.name, config.properties.clone())
                         .await?,
                 ),
             };
-            catalogs.insert(config.name, catalog);
+            catalogs.insert(config.name.clone(), catalog);
         }
-        Ok(Self { catalogs })
+        Ok(CatalogClients { catalogs })
     }
+}
 
+impl CatalogClients {
     pub async fn provider(
         &self,
         catalog: &str,

@@ -35,6 +35,7 @@ async fn app(policy: Policy) -> Arc<App> {
             Catalogs::load().await.unwrap(),
             AdmissionConfig::default(),
         )
+        .await
         .unwrap(),
         cursors: Cursors::new(Duration::from_secs(60), 16),
         inline_rows: 2,
@@ -83,6 +84,7 @@ async fn bounded_admission_rejects_overflow_and_releases_on_cancel() {
                 ..AdmissionConfig::default()
             },
         )
+        .await
         .unwrap(),
         cursors: Cursors::new(Duration::from_secs(60), 16),
         inline_rows: 2,
@@ -161,6 +163,7 @@ async fn admission_toggle_and_saturation_policies() {
                 ..AdmissionConfig::default()
             },
         )
+        .await
         .unwrap();
         let first = pool
             .execute(serde_json::from_value(query("SELECT 1")).unwrap(), "http")

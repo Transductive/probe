@@ -97,6 +97,10 @@ Each subscription event contains one DataFusion record batch encoded as JSON row
 | `PROBE_POOL_POLICY` | `round_robin` | `round_robin` or `least_used` (fewest active queries) |
 | `PROBE_ADMISSION_ENABLED` | `true` | Enable admission control and engine concurrency limits |
 | `PROBE_ENGINE_CONCURRENCY` | `1` | Maximum active queries on each engine |
+| `PROBE_ENGINE_CPU_THREADS` | `2` | Dedicated Tokio query worker threads and DataFusion target partitions per engine |
+| `PROBE_ENGINE_MEMORY_BYTES` | `536870912` | DataFusion reservation pool limit per engine (512 MiB) |
+| `PROBE_ENGINE_CPU_THRESHOLD` | `0.85` | CPU saturation threshold relative to the engine's worker count |
+| `PROBE_ENGINE_MEMORY_THRESHOLD` | `0.85` | DataFusion memory-pool saturation threshold |
 | `PROBE_QUEUE_CAPACITY` | `64` | Maximum queries waiting for admission across the pool |
 | `PROBE_SATURATION_POLICY` | `queue` | `queue`, `reject`, or `queue_with_deadline` when all engines are saturated |
 | `PROBE_QUEUE_DEADLINE_MS` | `30000` | Maximum wait for `queue_with_deadline` |
@@ -109,9 +113,11 @@ Each subscription event contains one DataFusion record batch encoded as JSON row
 
 The OpenTelemetry instruments track active and completed queries, execution duration, planning duration, time to first batch, rows, batches, and Arrow byte counts. Metrics have engine and transport attributes, and completed queries distinguish success, error, and cancellation. Each engine owns its runtime resources and receives isolated query session configuration.
 
-With admission enabled, HTTP, GraphQL, and Flight share a bounded FIFO queue. An engine is saturated when its active queries reach `PROBE_ENGINE_CONCURRENCY`. With the default three engines and concurrency of one, up to three queries execute at once and 64 can wait. Routing selects engines with capacity. An execution slot is held until the batch stream finishes, is dropped, or its unclaimed cursor expires.
+With admission enabled, HTTP, GraphQL, and Flight share a bounded FIFO queue. An engine is saturated when its active query count, DataFusion memory reservation utilization, or measured CPU utilization reaches its configured threshold. With the default three engines and concurrency of one, up to three queries execute at once and 64 can wait. Least-used routing compares the highest relative pressure across the three signals. An execution slot is held until the batch stream finishes, is dropped, or its unclaimed cursor expires.
 
-When all engines are saturated, `queue` waits for capacity, `reject` fails immediately, and `queue_with_deadline` waits up to `PROBE_QUEUE_DEADLINE_MS`. Disabling admission allows the routing policy to dispatch directly to engines. An admission rejection returns HTTP `429`, Flight `RESOURCE_EXHAUSTED`, or the GraphQL `RESOURCE_EXHAUSTED` error code. The engine status endpoint includes queue occupancy, saturation, and rejection counts. Metrics track engine saturation as active queries divided by the concurrency limit, and admission depth, wait time, and rejected requests by reason separately from execution time.
+Every engine owns a separate DataFusion memory pool, Tokio worker runtime, and Iceberg catalog clients initialized on that runtime, so Iceberg scans use the same engine's CPU accounting. Query planning and batch iteration execute on that runtime, and a single-batch channel propagates backpressure from the consumer. Linux and Windows OS thread clocks measure engine runtime CPU time; utilization is CPU seconds divided by elapsed wall time and configured worker count, sampled every 250 ms. CPU readings include engine runtime worker and blocking-thread activity. Shared service tasks outside that runtime are excluded. DataFusion memory reservations account for operators that register allocations with its pool, so process RSS and other Arrow allocations may differ from the reported pool usage.
+
+When all engines are saturated, `queue` waits for capacity, `reject` fails immediately, and `queue_with_deadline` waits up to `PROBE_QUEUE_DEADLINE_MS`. Disabling admission allows the routing policy to dispatch directly to engines. An admission rejection returns HTTP `429`, Flight `RESOURCE_EXHAUSTED`, or the GraphQL `RESOURCE_EXHAUSTED` error code. The engine status endpoint includes per-engine utilization, saturation reasons, queue occupancy, and rejection counts. Metrics track saturation as the highest of concurrency, memory, and CPU pressures relative to their thresholds, and admission depth, wait time, and rejected requests by reason separately from execution time.
 
 ## Local observability
 

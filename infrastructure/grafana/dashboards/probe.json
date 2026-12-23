@@ -6,7 +6,7 @@
     "datafusion"
   ],
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "refresh": "5s",
   "time": {
     "from": "now-15m",
@@ -328,7 +328,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 32,
+        "y": 40,
         "w": 24,
         "h": 12
       },
@@ -387,7 +387,125 @@
       "datasource": {
         "type": "prometheus",
         "uid": "probe-prometheus"
-      }
+      },
+      "description": "Combined pressure relative to concurrency, memory, and CPU thresholds. 100% means saturated."
+    },
+    {
+      "gridPos": {
+        "w": 8,
+        "h": 8,
+        "y": 32,
+        "x": 0
+      },
+      "options": {
+        "legend": {
+          "placement": "bottom",
+          "displayMode": "list"
+        }
+      },
+      "type": "timeseries",
+      "title": "Engine CPU utilization",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "probe-prometheus"
+      },
+      "fieldConfig": {
+        "overrides": [],
+        "defaults": {
+          "min": 0,
+          "unit": "percentunit"
+        }
+      },
+      "id": 11,
+      "targets": [
+        {
+          "expr": "max by (engine_id) (probe_engine_cpu_utilization)",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "probe-prometheus"
+          },
+          "legendFormat": "engine {{engine_id}}"
+        }
+      ]
+    },
+    {
+      "gridPos": {
+        "w": 8,
+        "h": 8,
+        "y": 32,
+        "x": 8
+      },
+      "options": {
+        "legend": {
+          "placement": "bottom",
+          "displayMode": "list"
+        }
+      },
+      "type": "timeseries",
+      "title": "Engine memory utilization",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "probe-prometheus"
+      },
+      "fieldConfig": {
+        "overrides": [],
+        "defaults": {
+          "min": 0,
+          "unit": "percentunit"
+        }
+      },
+      "id": 12,
+      "targets": [
+        {
+          "expr": "max by (engine_id) (probe_engine_memory_utilization)",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "probe-prometheus"
+          },
+          "legendFormat": "engine {{engine_id}}"
+        }
+      ]
+    },
+    {
+      "gridPos": {
+        "w": 8,
+        "h": 8,
+        "y": 32,
+        "x": 16
+      },
+      "options": {
+        "legend": {
+          "placement": "bottom",
+          "displayMode": "list"
+        }
+      },
+      "type": "timeseries",
+      "title": "DataFusion memory pool reserved",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "probe-prometheus"
+      },
+      "fieldConfig": {
+        "overrides": [],
+        "defaults": {
+          "min": 0,
+          "unit": "bytes"
+        }
+      },
+      "id": 13,
+      "targets": [
+        {
+          "expr": "max by (engine_id) (probe_engine_memory_reserved_bytes)",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "probe-prometheus"
+          },
+          "legendFormat": "engine {{engine_id}}"
+        }
+      ]
     }
   ]
 }

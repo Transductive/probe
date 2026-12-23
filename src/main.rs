@@ -1,5 +1,6 @@
 mod catalog;
 mod engine;
+mod engine_runtime;
 mod flight;
 mod http;
 mod results;
@@ -16,7 +17,9 @@ use tokio::net::TcpListener;
 use tracing_subscriber::{filter::filter_fn, prelude::*};
 
 use catalog::Catalogs;
-use engine::{AdmissionConfig, EnginePool, Policy, QueryRequest, SaturationPolicy};
+use engine::{
+    AdmissionConfig, EnginePool, EngineResources, Policy, QueryRequest, SaturationPolicy,
+};
 use results::{Batches, Cursors, Preview};
 
 pub struct App {
@@ -122,6 +125,12 @@ async fn main() -> Result<()> {
         queue_capacity: env("PROBE_QUEUE_CAPACITY", 64_usize)?,
         saturation_policy,
         queue_deadline: Duration::from_millis(env("PROBE_QUEUE_DEADLINE_MS", 30_000_u64)?),
+        resources: EngineResources {
+            cpu_threads: env("PROBE_ENGINE_CPU_THREADS", 2_usize)?,
+            memory_bytes: env("PROBE_ENGINE_MEMORY_BYTES", 512 * 1024 * 1024_usize)?,
+            cpu_threshold: env("PROBE_ENGINE_CPU_THRESHOLD", 0.85_f64)?,
+            memory_threshold: env("PROBE_ENGINE_MEMORY_THRESHOLD", 0.85_f64)?,
+        },
     };
     ensure!(
         ttl > 0 && capacity > 0,
@@ -133,16 +142,18 @@ async fn main() -> Result<()> {
             policy,
             Catalogs::load().await?,
             admission,
-        )?,
+        )
+        .await?,
         cursors: Cursors::new(Duration::from_secs(ttl), capacity),
         inline_rows: env("PROBE_INLINE_ROWS", 1000_usize)?,
         inline_bytes: env("PROBE_INLINE_BYTES", 1024 * 1024_usize)?,
     });
     let cleanup = app.clone();
     let janitor = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        let mut interval = tokio::time::interval(Duration::from_millis(250));
         loop {
             interval.tick().await;
+            cleanup.pool.sample_resources();
             cleanup.cursors.expire();
         }
     });
