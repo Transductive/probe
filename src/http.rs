@@ -1,0 +1,235 @@
+use std::sync::Arc;
+
+use anyhow::Result;
+use async_graphql::{EmptyMutation, EmptySubscription, Object, Schema, SimpleObject};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{Path, Query, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use bytes::Bytes;
+use datafusion::arrow::ipc::writer::StreamWriter;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    App,
+    engine::QueryRequest,
+    results::{Batches, Column, Preview, columns, json_rows, ndjson},
+};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Format {
+    #[default]
+    Json,
+    #[serde(alias = "jsonnd")]
+    Ndjson,
+    #[serde(alias = "arrow_ipc")]
+    Arrow,
+}
+
+#[derive(Deserialize)]
+struct Submission {
+    #[serde(flatten)]
+    query: QueryRequest,
+    #[serde(default)]
+    response_type: Format,
+}
+
+#[derive(Deserialize)]
+struct CursorOptions {
+    #[serde(default)]
+    format: Format,
+}
+
+#[derive(Serialize, SimpleObject)]
+struct ResultEnvelope {
+    columns: Vec<Column>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rows: Option<Vec<async_graphql::Json<Value>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flight_ticket: Option<String>,
+}
+
+impl ResultEnvelope {
+    async fn inline(mut batches: Batches) -> Result<Self> {
+        let columns = columns(&batches.schema());
+        let mut rows = Vec::new();
+        while let Some(batch) = batches.next().await {
+            rows.extend(json_rows(&batch?)?.into_iter().map(async_graphql::Json));
+        }
+        Ok(Self {
+            columns,
+            rows: Some(rows),
+            cursor_url: None,
+            flight_ticket: None,
+        })
+    }
+
+    fn cursor(app: &App, batches: Batches, format: Format) -> Result<Self> {
+        let columns = columns(&batches.schema());
+        let id = app.cursors.insert(batches)?;
+        let format = match format {
+            Format::Arrow => "arrow",
+            _ => "ndjson",
+        };
+        Ok(Self {
+            columns,
+            rows: None,
+            cursor_url: Some(format!("/v1/cursors/{id}?format={format}")),
+            flight_ticket: Some(id),
+        })
+    }
+}
+
+type GraphSchema = Schema<ReadQueries, EmptyMutation, EmptySubscription>;
+
+struct ReadQueries;
+
+#[Object]
+impl ReadQueries {
+    async fn sql(
+        &self,
+        ctx: &async_graphql::Context<'_>,
+        catalog: String,
+        database: String,
+        sql: String,
+    ) -> async_graphql::Result<ResultEnvelope> {
+        let app = ctx.data::<Arc<App>>()?;
+        let preview = app
+            .preview(
+                QueryRequest {
+                    catalog,
+                    database,
+                    sql,
+                },
+                "graphql",
+                true,
+            )
+            .await
+            .map_err(|err| async_graphql::Error::new(err.to_string()))?;
+        match preview {
+            Preview::Inline(batches) => ResultEnvelope::inline(batches).await,
+            Preview::Cursor(batches) => ResultEnvelope::cursor(app, batches, Format::Json),
+        }
+        .map_err(|err| async_graphql::Error::new(err.to_string()))
+    }
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    let schema = Schema::build(ReadQueries, EmptyMutation, EmptySubscription)
+        .data(app.clone())
+        .finish();
+    Router::new()
+        .route("/health", get(|| async { StatusCode::OK }))
+        .route("/v1/query", post(submit))
+        .route("/v1/cursors/{id}", get(cursor))
+        .route("/v1/engines", get(load))
+        .route(
+            "/graphql",
+            post(move |Json(request): Json<async_graphql::Request>| {
+                let schema: GraphSchema = schema.clone();
+                async move { Json(schema.execute(request).await) }
+            }),
+        )
+        .with_state(app)
+}
+
+async fn submit(State(app): State<Arc<App>>, Json(request): Json<Submission>) -> Response {
+    let preview = match app
+        .preview(
+            request.query,
+            "http",
+            !matches!(request.response_type, Format::Arrow),
+        )
+        .await
+    {
+        Ok(preview) => preview,
+        Err(error) => return failure(StatusCode::BAD_REQUEST, error),
+    };
+    match preview {
+        Preview::Inline(batches) => match request.response_type {
+            Format::Json => match ResultEnvelope::inline(batches).await {
+                Ok(result) => Json(result).into_response(),
+                Err(error) => failure(StatusCode::INTERNAL_SERVER_ERROR, error),
+            },
+            format => stream_response(batches, format),
+        },
+        Preview::Cursor(batches) => {
+            match ResultEnvelope::cursor(&app, batches, request.response_type) {
+                Ok(result) => (StatusCode::ACCEPTED, Json(result)).into_response(),
+                Err(error) => failure(StatusCode::SERVICE_UNAVAILABLE, error),
+            }
+        }
+    }
+}
+
+async fn cursor(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    Query(options): Query<CursorOptions>,
+) -> Response {
+    match app.cursors.take(&id) {
+        Some(batches) => stream_response(batches, options.format),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "cursor missing, expired, or already consumed"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn load(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(json!({"policy": app.pool.policy(), "engines": app.pool.loads()}))
+}
+
+fn failure(status: StatusCode, error: anyhow::Error) -> Response {
+    (status, Json(json!({"error": error.to_string()}))).into_response()
+}
+
+fn stream_response(mut batches: Batches, format: Format) -> Response {
+    if matches!(format, Format::Arrow) {
+        let schema = batches.schema();
+        let stream = async_stream::try_stream! {
+            let mut writer = StreamWriter::try_new(Vec::new(), &schema).map_err(std::io::Error::other)?;
+            yield Bytes::from(std::mem::take(writer.get_mut()));
+            while let Some(batch) = batches.next().await {
+                writer.write(&batch.map_err(std::io::Error::other)?).map_err(std::io::Error::other)?;
+                yield Bytes::from(std::mem::take(writer.get_mut()));
+            }
+            writer.finish().map_err(std::io::Error::other)?;
+            yield Bytes::from(std::mem::take(writer.get_mut()));
+        };
+        let stream = futures::StreamExt::map(
+            stream,
+            |item: std::result::Result<Bytes, std::io::Error>| item,
+        );
+        (
+            [(header::CONTENT_TYPE, "application/vnd.apache.arrow.stream")],
+            Body::from_stream(stream),
+        )
+            .into_response()
+    } else {
+        let stream = async_stream::try_stream! {
+            while let Some(batch) = batches.next().await {
+                let data = ndjson(&batch.map_err(std::io::Error::other)?).map_err(std::io::Error::other)?;
+                if !data.is_empty() { yield Bytes::from(data); }
+            }
+        };
+        let stream = futures::StreamExt::map(
+            stream,
+            |item: std::result::Result<Bytes, std::io::Error>| item,
+        );
+        (
+            [(header::CONTENT_TYPE, "application/x-ndjson")],
+            Body::from_stream(stream),
+        )
+            .into_response()
+    }
+}

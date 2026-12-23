@@ -1,0 +1,37 @@
+[package]
+name = "memo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+async-graphql = { version = "7", default-features = false }
+async-trait = "0.1"
+async-stream = "0.3"
+arrow-flight = "58.4"
+axum = { version = "0.8", features = ["http2"] }
+bytes = "1"
+datafusion = "54"
+futures = "0.3"
+iceberg = "0.11"
+iceberg-catalog-glue = "0.11"
+iceberg-catalog-rest = "0.11"
+iceberg-datafusion = "0.11"
+iceberg-storage-opendal = { version = "0.11", default-features = false, features = ["opendal-s3", "opendal-fs"] }
+opentelemetry = "0.33"
+opentelemetry_sdk = "0.33"
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["grpc-tonic", "metrics"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tonic = "0.14"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[profile.dev]
+debug = 0

@@ -1,0 +1,217 @@
+use std::{io::Cursor, sync::Arc, time::Duration};
+
+use arrow_flight::{
+    FlightDescriptor, Ticket, decode::FlightRecordBatchStream, error::FlightError,
+    flight_service_server::FlightService,
+};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use datafusion::arrow::ipc::reader::StreamReader;
+use futures::TryStreamExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::{
+    App,
+    catalog::Catalogs,
+    engine::{EnginePool, Policy},
+    flight::Flight,
+    http,
+    results::Cursors,
+};
+
+async fn app(policy: Policy) -> Arc<App> {
+    Arc::new(App {
+        pool: EnginePool::new(3, policy, Catalogs::load().await.unwrap()).unwrap(),
+        cursors: Cursors::new(Duration::from_secs(60), 16),
+        inline_rows: 2,
+        inline_bytes: 1024 * 1024,
+    })
+}
+
+fn query(sql: &str) -> Value {
+    json!({"catalog":"local", "database":"public", "sql":sql})
+}
+
+async fn post(router: &Router, path: &str, value: Value) -> axum::response::Response {
+    router
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header("content-type", "application/json")
+                .body(Body::from(value.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn get(router: &Router, url: &str) -> axum::response::Response {
+    router
+        .clone()
+        .oneshot(Request::get(url).body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn body(response: axum::response::Response) -> bytes::Bytes {
+    to_bytes(response.into_body(), 1024 * 1024).await.unwrap()
+}
+
+#[tokio::test]
+async fn query_inline_and_read_only() {
+    let router = http::router(app(Policy::RoundRobin).await);
+    let response = post(
+        &router,
+        "/v1/query",
+        query("WITH x AS (SELECT 42 AS n) SELECT n FROM x"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(result["rows"], json!([{"n":42}]));
+    for sql in [
+        "CREATE TABLE bad AS SELECT 1",
+        "SELECT 1; SELECT 2",
+        "SET datafusion.execution.batch_size = 1",
+        "INSERT INTO bad VALUES (1)",
+        "COPY (SELECT 1) TO '/tmp/memo-test.csv'",
+    ] {
+        let response = post(&router, "/v1/query", query(sql)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn cursor_preserves_preview_batches_and_is_single_use() {
+    let router = http::router(app(Policy::RoundRobin).await);
+    let response = post(
+        &router,
+        "/v1/query",
+        query("SELECT * FROM (VALUES (1), (2), (3)) AS t(n) ORDER BY n"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    let url = result["cursor_url"].as_str().unwrap();
+    let response = get(&router, url).await;
+    assert_eq!(response.headers()["content-type"], "application/x-ndjson");
+    let rows: Vec<Value> = serde_json::Deserializer::from_slice(&body(response).await)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows, vec![json!({"n":1}), json!({"n":2}), json!({"n":3})]);
+    assert_eq!(get(&router, url).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn cursor_arrow_override_and_graphql_reads() {
+    let router = http::router(app(Policy::RoundRobin).await);
+    let response = post(
+        &router,
+        "/v1/query",
+        query("SELECT * FROM (VALUES (1), (2), (3)) AS t(n)"),
+    )
+    .await;
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    let url = result["cursor_url"]
+        .as_str()
+        .unwrap()
+        .replace("ndjson", "arrow");
+    let response = get(&router, &url).await;
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/vnd.apache.arrow.stream"
+    );
+    let reader = StreamReader::try_new(Cursor::new(body(response).await), None).unwrap();
+    assert_eq!(
+        reader.map(|batch| batch.unwrap().num_rows()).sum::<usize>(),
+        3
+    );
+    let response = post(&router, "/graphql", json!({"query":"{ sql(catalog: \"local\", database: \"public\", sql: \"SELECT 7 AS n\") { rows cursorUrl } }"})).await;
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(result["data"]["sql"]["rows"], json!([{"n":7}]));
+}
+
+#[tokio::test]
+async fn flight_returns_native_batches() {
+    let service = Flight(app(Policy::RoundRobin).await);
+    let descriptor = FlightDescriptor::new_cmd(query("SELECT 42 AS n").to_string());
+    let info = service
+        .get_flight_info(tonic::Request::new(descriptor))
+        .await
+        .unwrap()
+        .into_inner();
+    let ticket: Ticket = info.endpoint[0].ticket.clone().unwrap();
+    let response = service
+        .do_get(tonic::Request::new(ticket))
+        .await
+        .unwrap()
+        .into_inner();
+    let stream = FlightRecordBatchStream::new_from_flight_data(response.map_err(FlightError::from));
+    let batches: Vec<_> = stream.try_collect().await.unwrap();
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        1
+    );
+    assert_eq!(batches[0].schema().field(0).name(), "n");
+}
+
+#[tokio::test]
+async fn least_used_counts_live_cursors() {
+    let router = http::router(app(Policy::LeastUsed).await);
+    // Leave two large queries unconsumed, causing the third request to use engine 2.
+    let mut urls = Vec::new();
+    for _ in 0..3 {
+        let response = post(
+            &router,
+            "/v1/query",
+            query("SELECT * FROM (VALUES (1), (2), (3)) AS t(n)"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+        urls.push(result["cursor_url"].as_str().unwrap().to_owned());
+    }
+    let load: Value =
+        serde_json::from_slice(&body(get(&router, "/v1/engines").await).await).unwrap();
+    assert_eq!(
+        load["engines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|engine| engine["active_queries"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![1, 1, 1]
+    );
+    // Finish engine 1's cursor. Least-used must skip engine 0, even though it is next in rotation.
+    body(get(&router, &urls[1]).await).await;
+    let response = post(&router, "/v1/query", query("SELECT 1 AS n")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let load: Value =
+        serde_json::from_slice(&body(get(&router, "/v1/engines").await).await).unwrap();
+    assert_eq!(load["engines"][0]["total_queries"], 1);
+    assert_eq!(load["engines"][1]["total_queries"], 2);
+    assert_eq!(load["engines"][2]["total_queries"], 1);
+}
+
+#[tokio::test]
+async fn round_robin_rotates_engines() {
+    let router = http::router(app(Policy::RoundRobin).await);
+    for _ in 0..4 {
+        assert_eq!(
+            post(&router, "/v1/query", query("SELECT 1 AS n"))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+    let load: Value =
+        serde_json::from_slice(&body(get(&router, "/v1/engines").await).await).unwrap();
+    assert_eq!(load["engines"][0]["total_queries"], 2);
+    assert_eq!(load["engines"][1]["total_queries"], 1);
+    assert_eq!(load["engines"][2]["total_queries"], 1);
+}
