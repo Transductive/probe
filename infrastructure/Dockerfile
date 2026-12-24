@@ -23,9 +23,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM rust-source AS build
 ARG PROBE_BUILD_PROFILE=release
+ARG PROBE_BUILD_JOBS=4
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/work/target \
-    cargo build --locked --profile "$PROBE_BUILD_PROFILE" -j 4 && \
+    cargo build --locked --profile "$PROBE_BUILD_PROFILE" -j "$PROBE_BUILD_JOBS" && \
     if [ "$PROBE_BUILD_PROFILE" = dev ]; then cp target/debug/probe /probe; else cp "target/$PROBE_BUILD_PROFILE/probe" /probe; fi
 RUN install -d -o 65532 -g 65532 -m 0755 /runtime-data
 
