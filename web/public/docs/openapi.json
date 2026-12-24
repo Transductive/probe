@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Probe HTTP API",
-    "version": "0.1.0",
+    "version": "0.0.1",
     "description": "Read-only SQL queries with streaming NDJSON or Arrow IPC results, plus HTTP catalog management. One SQL statement per request. A cursor can be claimed once by HTTP or Arrow Flight."
   },
   "servers": [{ "url": "/" }],
@@ -37,13 +37,15 @@
             "description": "Inline or direct streaming result",
             "headers": {
               "X-Probe-Query-Id": {
-                "description": "Query activity UUID, present for Arrow and NDJSON streaming responses",
+                "description": "Query activity UUID",
                 "schema": { "type": "string", "format": "uuid" }
               },
               "X-Probe-Engine-Id": {
-                "description": "Zero-based DataFusion engine ID, present for Arrow and NDJSON streaming responses",
+                "description": "Zero-based DataFusion engine ID",
                 "schema": { "type": "integer", "minimum": 0 }
-              }
+              },
+              "X-Probe-Engine-UUID": { "$ref": "#/components/headers/EngineUuid" },
+              "X-Probe-Backend-UUID": { "$ref": "#/components/headers/BackendUuid" }
             },
             "content": {
               "application/json": {
@@ -60,6 +62,12 @@
           },
           "202": {
             "description": "Result exceeds the inline threshold",
+            "headers": {
+              "X-Probe-Query-Id": { "schema": { "type": "string", "format": "uuid" } },
+              "X-Probe-Engine-Id": { "schema": { "type": "integer", "minimum": 0 } },
+              "X-Probe-Engine-UUID": { "$ref": "#/components/headers/EngineUuid" },
+              "X-Probe-Backend-UUID": { "$ref": "#/components/headers/BackendUuid" }
+            },
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/CursorResult" }
@@ -69,6 +77,14 @@
           "400": { "$ref": "#/components/responses/BadRequest" },
           "429": { "$ref": "#/components/responses/ResourceExhausted" },
           "503": { "$ref": "#/components/responses/Unavailable" },
+          "504": {
+            "description": "Query deadline expired before response headers were sent",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
           "500": { "$ref": "#/components/responses/Internal" }
         }
       }
@@ -78,7 +94,7 @@
         "tags": ["Queries"],
         "summary": "Claim a result cursor",
         "operationId": "claimCursor",
-        "description": "Streams the batches until completion or disconnect. A cursor expires before being claimed, by default after 60 seconds. Either HTTP consumption or Arrow Flight DoGet claims it.",
+        "description": "Streams the batches until completion or disconnect. A cursor expires before being claimed, by default after 60 seconds. HTTP GET or Arrow Flight DoGet claims it once. HEAD returns 405 and preserves the cursor.",
         "parameters": [
           {
             "name": "id",
@@ -100,6 +116,12 @@
         "responses": {
           "200": {
             "description": "Streaming result",
+            "headers": {
+              "X-Probe-Query-Id": { "schema": { "type": "string", "format": "uuid" } },
+              "X-Probe-Engine-Id": { "schema": { "type": "integer", "minimum": 0 } },
+              "X-Probe-Engine-UUID": { "$ref": "#/components/headers/EngineUuid" },
+              "X-Probe-Backend-UUID": { "$ref": "#/components/headers/BackendUuid" }
+            },
             "content": {
               "application/x-ndjson": {
                 "schema": { "type": "string" },
@@ -117,6 +139,18 @@
                 "schema": { "$ref": "#/components/schemas/Error" }
               }
             }
+          }
+        }
+      },
+      "head": {
+        "tags": ["Queries"],
+        "summary": "Reject HEAD without claiming the cursor",
+        "operationId": "rejectCursorHead",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "405": {
+            "description": "Only GET claims a cursor over HTTP. The cursor remains available.",
+            "headers": { "Allow": { "schema": { "type": "string", "const": "GET" } } }
           }
         }
       }
@@ -193,6 +227,7 @@
           "400": { "$ref": "#/components/responses/BadRequest" },
           "409": { "$ref": "#/components/responses/CatalogConflict" },
           "422": { "$ref": "#/components/responses/InvalidBody" },
+          "429": { "$ref": "#/components/responses/CatalogBusy" },
           "500": {
             "description": "Registration could not be saved",
             "content": {
@@ -201,7 +236,8 @@
               }
             }
           },
-          "502": { "$ref": "#/components/responses/CatalogUpstream" }
+          "502": { "$ref": "#/components/responses/CatalogUpstream" },
+          "504": { "$ref": "#/components/responses/CatalogDeadline" }
         }
       }
     },
@@ -238,7 +274,9 @@
             }
           },
           "404": { "$ref": "#/components/responses/CatalogNotFound" },
-          "502": { "$ref": "#/components/responses/CatalogUpstream" }
+          "429": { "$ref": "#/components/responses/CatalogBusy" },
+          "502": { "$ref": "#/components/responses/CatalogUpstream" },
+          "504": { "$ref": "#/components/responses/CatalogDeadline" }
         }
       },
       "post": {
@@ -274,8 +312,10 @@
           "404": { "$ref": "#/components/responses/CatalogNotFound" },
           "409": { "$ref": "#/components/responses/CatalogConflict" },
           "422": { "$ref": "#/components/responses/InvalidBody" },
+          "429": { "$ref": "#/components/responses/CatalogBusy" },
           "501": { "$ref": "#/components/responses/CatalogUnsupported" },
-          "502": { "$ref": "#/components/responses/CatalogUpstream" }
+          "502": { "$ref": "#/components/responses/CatalogUpstream" },
+          "504": { "$ref": "#/components/responses/CatalogDeadline" }
         }
       }
     },
@@ -316,7 +356,9 @@
             }
           },
           "404": { "$ref": "#/components/responses/CatalogNotFound" },
-          "502": { "$ref": "#/components/responses/CatalogUpstream" }
+          "429": { "$ref": "#/components/responses/CatalogBusy" },
+          "502": { "$ref": "#/components/responses/CatalogUpstream" },
+          "504": { "$ref": "#/components/responses/CatalogDeadline" }
         }
       },
       "post": {
@@ -389,22 +431,92 @@
           "404": { "$ref": "#/components/responses/CatalogNotFound" },
           "409": { "$ref": "#/components/responses/CatalogConflict" },
           "422": { "$ref": "#/components/responses/InvalidBody" },
+          "429": { "$ref": "#/components/responses/CatalogBusy" },
           "501": { "$ref": "#/components/responses/CatalogUnsupported" },
-          "502": { "$ref": "#/components/responses/CatalogUpstream" }
+          "502": { "$ref": "#/components/responses/CatalogUpstream" },
+          "504": { "$ref": "#/components/responses/CatalogDeadline" }
         }
       }
     },
     "/v1/engines": {
       "get": {
         "tags": ["Admission & health"],
-        "summary": "Current engine utilization and admission state",
+        "summary": "List DataFusion Engines",
+        "description": "Versioned alias for GET /engines.",
         "operationId": "engineLoads",
         "responses": {
+          "200": { "$ref": "#/components/responses/EnginePoolStatus" }
+        }
+      }
+    },
+    "/engines": {
+      "get": {
+        "tags": ["Admission & health"],
+        "summary": "List DataFusion Engines",
+        "operationId": "listDataFusionEngines",
+        "responses": {
+          "200": { "$ref": "#/components/responses/EnginePoolStatus" }
+        }
+      }
+    },
+    "/engines/{uuid}": {
+      "get": {
+        "tags": ["Admission & health"],
+        "summary": "Get DataFusion Engine by UUID",
+        "operationId": "getDataFusionEngine",
+        "parameters": [{ "$ref": "#/components/parameters/EngineUuid" }],
+        "responses": {
+          "200": { "$ref": "#/components/responses/EngineStatus" },
+          "400": { "$ref": "#/components/responses/InvalidEngineUuid" },
+          "404": { "$ref": "#/components/responses/EngineNotFound" }
+        }
+      }
+    },
+    "/v1/engines/{uuid}": {
+      "get": {
+        "tags": ["Admission & health"],
+        "summary": "Get DataFusion Engine by UUID",
+        "description": "Versioned alias for GET /engines/{uuid}.",
+        "operationId": "getVersionedDataFusionEngine",
+        "parameters": [{ "$ref": "#/components/parameters/EngineUuid" }],
+        "responses": {
+          "200": { "$ref": "#/components/responses/EngineStatus" },
+          "400": { "$ref": "#/components/responses/InvalidEngineUuid" },
+          "404": { "$ref": "#/components/responses/EngineNotFound" }
+        }
+      }
+    },
+    "/v1/backends": {
+      "get": {
+        "tags": ["Admission & health"],
+        "summary": "Get Backend Fleet Capacity",
+        "description": "Aggregates the configured backend pools over a rolling window and reports an advisory scaling recommendation.",
+        "operationId": "getBackendFleetCapacity",
+        "responses": {
           "200": {
-            "description": "Engine pool state",
+            "description": "Backend observations and fleet totals",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/BackendFleet" } } }
+          }
+        }
+      }
+    },
+    "/v1/admin/config": {
+      "get": {
+        "tags": ["Admission & health"],
+        "summary": "Admin Console Configuration",
+        "operationId": "adminConfig",
+        "responses": {
+          "200": {
+            "description": "Public console links enabled for this deployment",
             "content": {
               "application/json": {
-                "schema": { "$ref": "#/components/schemas/EnginePool" }
+                "schema": {
+                  "type": "object",
+                  "required": ["grafana_url"],
+                  "properties": {
+                    "grafana_url": { "type": ["string", "null"], "format": "uri" }
+                  }
+                }
               }
             }
           }
@@ -474,14 +586,40 @@
     "/health": {
       "get": {
         "tags": ["Admission & health"],
-        "summary": "HTTP liveness",
+        "summary": "HTTP Readiness",
         "operationId": "health",
-        "responses": { "200": { "description": "Service is listening" } }
+        "responses": {
+          "200": { "description": "Service is accepting queries" },
+          "503": { "description": "Service is draining" }
+        }
       }
     }
   },
   "components": {
+    "parameters": {
+      "EngineUuid": {
+        "name": "uuid", "in": "path", "required": true,
+        "description": "Random engine ID returned by the engine list for the current process lifetime.",
+        "schema": { "type": "string", "format": "uuid" }
+      }
+    },
     "responses": {
+      "EnginePoolStatus": {
+        "description": "Live engine pool and admission state",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EnginePool" } } }
+      },
+      "EngineStatus": {
+        "description": "Live DataFusion wrapper state",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/EngineLoad" } } }
+      },
+      "InvalidEngineUuid": {
+        "description": "Malformed engine UUID",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "EngineNotFound": {
+        "description": "The local pool has no engine with this UUID",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
       "CatalogConflict": {
         "description": "Catalog, database, or table already exists",
         "content": {
@@ -534,6 +672,14 @@
           }
         }
       },
+      "CatalogBusy": {
+        "description": "Catalog operation concurrency limit reached. Retry when catalog capacity is available.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "CatalogDeadline": {
+        "description": "Catalog operation deadline exceeded.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
       "Unavailable": {
         "description": "Cursor capacity reached",
         "content": {
@@ -550,6 +696,10 @@
           }
         }
       }
+    },
+    "headers": {
+      "EngineUuid": { "description": "Engine identity for its lifetime", "schema": { "type": "string", "format": "uuid" } },
+      "BackendUuid": { "description": "Backend instance identity for its lifetime", "schema": { "type": "string", "format": "uuid" } }
     },
     "schemas": {
       "CatalogSummary": {
@@ -671,8 +821,12 @@
       },
       "InlineResult": {
         "type": "object",
-        "required": ["columns", "rows"],
+        "required": ["query_id", "engine_id", "engine_uuid", "backend_uuid", "columns", "rows"],
         "properties": {
+          "query_id": { "type": "string", "format": "uuid" },
+          "engine_id": { "type": "integer" },
+          "engine_uuid": { "type": "string", "format": "uuid" },
+          "backend_uuid": { "type": "string", "format": "uuid" },
           "columns": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/Column" }
@@ -686,8 +840,12 @@
       },
       "CursorResult": {
         "type": "object",
-        "required": ["columns", "cursor_url", "flight_ticket"],
+        "required": ["query_id", "engine_id", "engine_uuid", "backend_uuid", "columns", "cursor_url", "flight_ticket"],
         "properties": {
+          "query_id": { "type": "string", "format": "uuid" },
+          "engine_id": { "type": "integer" },
+          "engine_uuid": { "type": "string", "format": "uuid" },
+          "backend_uuid": { "type": "string", "format": "uuid" },
           "columns": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/Column" }
@@ -705,16 +863,23 @@
       "EngineLoad": {
         "type": "object",
         "properties": {
-          "id": { "type": "integer" },
+          "id": { "type": "integer", "description": "Zero-based position in the local pool" },
+          "uuid": { "type": "string", "format": "uuid" },
+          "kind": { "type": "string", "enum": ["datafusion"] },
           "active_queries": { "type": "integer" },
           "total_queries": { "type": "integer" },
+          "concurrency_limit": { "type": "integer" },
+          "target_partitions": { "type": "integer" },
+          "batch_size": { "type": "integer" },
           "memory_reserved_bytes": { "type": "integer" },
           "memory_limit_bytes": { "type": "integer" },
+          "memory_threshold": { "type": "number" },
           "memory_utilization": {
             "type": "number",
             "description": "Fraction of DataFusion memory pool reserved"
           },
           "cpu_threads": { "type": "integer" },
+          "cpu_threshold": { "type": "number" },
           "cpu_sampled_threads": { "type": "integer" },
           "cpu_seconds": { "type": "number" },
           "cpu_utilization": {
@@ -725,7 +890,21 @@
             "type": "number",
             "description": "Highest pressure relative to configured thresholds"
           },
+          "resource_pressure": {
+            "type": "number",
+            "description": "Highest measured CPU or memory pressure relative to its threshold"
+          },
+          "awaiting_cpu_sample": {
+            "type": "boolean",
+            "description": "Engine has headroom and an active query admitted since the latest CPU sample"
+          },
           "saturated": { "type": "boolean" },
+          "accepting_queries": {
+            "type": "boolean",
+            "description": "Whether the shared backend gate and this engine's admission state allow new work"
+          },
+          "buffered_result_bytes": { "type": "integer", "description": "Arrow preview/cursor batches retained by this engine" },
+          "storage": { "$ref": "#/components/schemas/EngineStorageLoad" },
           "saturation_reasons": {
             "type": "array",
             "items": {
@@ -744,10 +923,15 @@
             "enum": ["queue", "reject", "queue_with_deadline"]
           },
           "saturated_engines": { "type": "integer" },
+          "sampling_engines": { "type": "integer" },
           "queue_deadline_ms": { "type": "integer" },
           "queued": { "type": "integer" },
           "queue_capacity": { "type": "integer" },
-          "concurrency_per_engine": { "type": "integer" },
+          "queue_backend": { "type": "string" },
+          "concurrency_per_engine": {
+            "type": "integer",
+            "description": "Hard query-count ceiling per engine when admission is enabled"
+          },
           "cpu_threshold": { "type": "number" },
           "memory_threshold": { "type": "number" },
           "rejected": { "type": "integer" }
@@ -755,14 +939,190 @@
       },
       "EnginePool": {
         "type": "object",
-        "required": ["policy", "engines", "admission"],
+        "required": ["backend_uuid", "draining", "policy", "engines", "admission", "capacity"],
         "properties": {
+          "backend_uuid": { "type": "string", "format": "uuid" },
+          "draining": { "type": "boolean" },
           "policy": { "type": "string", "enum": ["round_robin", "least_used"] },
           "engines": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/EngineLoad" }
           },
-          "admission": { "$ref": "#/components/schemas/Admission" }
+          "admission": { "$ref": "#/components/schemas/Admission" },
+          "capacity": {
+            "description": "Smallest measured CPU and memory budgets and their usage, or null when unavailable",
+            "type": ["object", "null"],
+            "properties": {
+              "cpu_limit_cores": { "type": "number" },
+              "cpu_used_cores": { "type": "number" },
+              "memory_limit_bytes": { "type": "integer" },
+              "memory_used_bytes": { "type": "integer" }
+            }
+          },
+          "resources": { "$ref": "#/components/schemas/BackendResources" },
+          "workload": { "description": "Cumulative query outcomes, Arrow volume, slot durations and latency histogram buckets since backend startup", "type": ["object", "null"], "properties": {
+            "counters": { "type": "object", "additionalProperties": true },
+            "active_slots": { "$ref": "#/components/schemas/SlotLoad" },
+            "timing": { "type": "object", "additionalProperties": true },
+            "latency_bounds_micros": { "type": "array", "items": { "type": "integer" } }
+          } }
+        }
+      },
+      "SlotLoad": { "type": "object", "properties": { "planning": { "type": "integer" }, "execution": { "type": "integer" }, "cursor_wait": { "type": "integer" }, "delivery_wait": { "type": "integer" } } },
+      "CacheLoad": {
+        "type": "object",
+        "properties": {
+          "bytes": { "type": "integer" }, "limit_bytes": { "type": "integer" }, "entries": { "type": "integer" }
+        }
+      },
+      "EngineStorageLoad": {
+        "type": "object",
+        "properties": {
+          "metadata_cache": { "$ref": "#/components/schemas/CacheLoad" },
+          "statistics_cache": { "$ref": "#/components/schemas/CacheLoad" },
+          "file_list_cache": { "$ref": "#/components/schemas/CacheLoad" },
+          "spilling_enabled": { "type": "boolean" },
+          "spill_bytes": { "type": "integer", "description": "Current temporary disk bytes, separate from RAM" },
+          "spill_limit_bytes": { "type": "integer" },
+          "spill_files": { "type": "integer" }
+        }
+      },
+      "CpuResourceLoad": {
+        "type": "object",
+        "properties": {
+          "scope": { "type": "string", "enum": ["cgroup", "parent_cgroup", "host", "cpu_affinity"] },
+          "used_cores": { "type": "number" }, "limit_cores": { "type": "number" },
+          "utilization": { "type": "number" }, "throttled_period_fraction": { "type": ["number", "null"] }
+        }
+      },
+      "MemoryResourceLoad": {
+        "type": "object",
+        "properties": {
+          "scope": { "type": "string", "enum": ["cgroup", "parent_cgroup", "host"] },
+          "used_bytes": { "type": "integer", "description": "Total measured memory usage" },
+          "pressure_bytes": { "type": "integer", "description": "Estimated working set used by admission" },
+          "limit_bytes": { "type": "integer" }, "utilization": { "type": "number" }
+        }
+      },
+      "BackendResources": {
+        "type": ["object", "null"],
+        "description": "Aggregate admission gate, memory accounting and storage. Memory views overlap.",
+        "properties": {
+          "cpu": { "anyOf": [{ "$ref": "#/components/schemas/CpuResourceLoad" }, { "type": "null" }] },
+          "memory": { "anyOf": [{ "$ref": "#/components/schemas/MemoryResourceLoad" }, { "type": "null" }] },
+          "cpu_constraints": { "type": "array", "items": { "$ref": "#/components/schemas/CpuResourceLoad" } },
+          "memory_constraints": { "type": "array", "items": { "$ref": "#/components/schemas/MemoryResourceLoad" } },
+          "cpu_threshold": { "type": "number" }, "memory_threshold": { "type": "number" },
+          "cpu_headroom_cores": { "type": ["number", "null"] }, "memory_headroom_bytes": { "type": ["integer", "null"] },
+          "process": {
+            "type": "object",
+            "properties": {
+              "rss_bytes": { "type": ["integer", "null"] }, "peak_rss_bytes": { "type": ["integer", "null"] },
+              "anonymous_rss_bytes": { "type": ["integer", "null"] }, "file_rss_bytes": { "type": ["integer", "null"] },
+              "shared_rss_bytes": { "type": ["integer", "null"] }, "swap_bytes": { "type": ["integer", "null"] },
+              "private_committed_bytes": { "type": ["integer", "null"] }, "rust_heap_live_bytes": { "type": ["integer", "null"] }
+            }
+          },
+          "cgroup": {
+            "type": ["object", "null"],
+            "properties": {
+              "current_bytes": { "type": ["integer", "null"] }, "limit_bytes": { "type": ["integer", "null"] },
+              "anonymous_bytes": { "type": ["integer", "null"] }, "file_cache_bytes": { "type": ["integer", "null"] },
+              "inactive_file_bytes": { "type": ["integer", "null"] }, "mapped_file_bytes": { "type": ["integer", "null"] },
+              "shared_bytes": { "type": ["integer", "null"] }, "kernel_bytes": { "type": ["integer", "null"] }
+            }
+          },
+          "datafusion_reserved_bytes": { "type": "integer" }, "datafusion_memory_limit_bytes": { "type": "integer" },
+          "buffered_result_bytes": { "type": "integer" }, "storage": { "$ref": "#/components/schemas/EngineStorageLoad" },
+          "saturated": { "type": "boolean" }, "saturation_reasons": { "type": "array", "items": { "type": "string", "enum": ["cpu", "memory"] } },
+          "accepting_queries": { "type": "boolean" }
+        }
+      },
+      "BackendFleet": {
+        "type": "object",
+        "properties": {
+          "poll_interval_ms": { "type": "integer" },
+          "window_ms": { "type": "integer" },
+          "max_engines_per_backend": { "type": "integer" },
+          "recommendation": {
+            "type": "string",
+            "enum": ["insufficient_data", "warming_up", "no_sustained_pressure", "add_engine", "add_backend", "consumer_bottleneck"]
+          },
+          "scaling_policy": { "type": "object", "additionalProperties": { "type": "number" } },
+          "expand_backends": { "type": "array", "items": { "type": "string", "format": "uuid" } },
+          "ensemble": {
+            "type": "object",
+            "properties": {
+              "ready_backends": { "type": "integer" },
+              "engines": { "type": "integer" },
+              "saturated_engines": { "type": "integer" },
+              "active_queries": { "type": "integer" },
+              "engine_cpu_used_cores": { "type": "number" },
+              "engine_cpu_samples": { "type": "integer" },
+              "engine_memory_reserved_bytes": { "type": "integer" },
+              "queued": { "type": "integer" },
+              "mean_queued": { "type": "number" },
+              "mean_saturated_engines": { "type": "number" },
+              "mean_active_queries": { "type": "number" },
+              "mean_engine_cpu_used_cores": { "type": "number" },
+              "mean_engine_cpu_samples": { "type": "number" },
+              "mean_engine_memory_reserved_bytes": { "type": "number" },
+              "rejected": { "type": "integer", "description": "Rejection counter increase over the window" },
+              "workload_backends": { "type": "integer" },
+              "rates": { "type": "object", "additionalProperties": { "type": "number" } },
+              "latencies": { "type": "object", "additionalProperties": { "type": ["number", "null"] } },
+              "completed_per_engine_per_second": { "type": "number" }
+            }
+          },
+          "backends": { "type": "array", "items": { "$ref": "#/components/schemas/BackendObservation" } }
+        }
+      },
+      "BackendObservation": {
+        "type": "object",
+        "required": ["endpoint", "reachable"],
+        "properties": {
+          "endpoint": { "type": "string", "format": "uri" },
+          "reachable": { "type": "boolean" },
+          "duplicate": { "type": "boolean" },
+          "pool": { "$ref": "#/components/schemas/EnginePool" },
+          "window": {
+            "type": "object",
+            "properties": {
+              "complete": { "type": "boolean" },
+              "samples": { "type": "integer" },
+              "pressure_fraction": { "type": "number" },
+              "resource_pressure_fraction": { "type": "number" },
+              "mean_throttled_period_fraction": { "type": ["number", "null"] },
+              "cpu_throttled": { "type": "boolean" },
+              "consumer_wait_fraction": { "type": ["number", "null"] },
+              "consumer_limited": { "type": "boolean" },
+              "demand_exceeds_capacity": { "type": "boolean" },
+              "workload": { "type": ["object", "null"], "additionalProperties": true },
+              "mean_queued": { "type": "number" },
+              "mean_saturated_engines": { "type": "number" },
+              "mean_active_queries": { "type": "number" },
+              "mean_engine_cpu_used_cores": { "type": "number" },
+              "mean_engine_cpu_samples": { "type": "number" },
+              "mean_engine_memory_reserved_bytes": { "type": "number" },
+              "rejected": { "type": "integer" }
+            }
+          },
+          "engine_expansion": {
+            "type": "object",
+            "properties": {
+              "capacity": { "type": "string", "enum": ["fits", "limited", "unknown", "engine_limit", "cpu_throttled", "diminishing_returns"] },
+              "required_cpu_cores": { "type": "integer" },
+              "required_memory_bytes": { "type": "integer" },
+              "cpu_headroom_cores": { "type": ["number", "null"] },
+              "memory_headroom_bytes": { "type": ["integer", "null"] }
+            }
+          },
+          "marginal_throughput": { "type": "object", "properties": {
+            "status": { "type": "string" }, "baseline_engines": { "type": ["integer", "null"] },
+            "current_engines": { "type": "integer" }, "baseline_completed_per_second": { "type": ["number", "null"] },
+            "current_completed_per_second": { "type": ["number", "null"] }, "workload_mix_distance": { "type": ["number", "null"] },
+            "marginal_efficiency": { "type": ["number", "null"] }, "diminishing_returns": { "type": "boolean" }
+          } }
         }
       },
       "QueryActivity": {
@@ -787,10 +1147,25 @@
             ]
           },
           "engine_id": { "type": ["integer", "null"] },
+          "engine_uuid": { "type": ["string", "null"], "format": "uuid" },
+          "backend_uuid": { "type": "string", "format": "uuid" },
           "received_at_ms": { "type": "integer" },
           "updated_at_ms": { "type": "integer" },
           "queue_ms": { "type": ["integer", "null"] },
           "duration_ms": { "type": ["integer", "null"] },
+          "stop_reason": { "type": ["string", "null"] },
+          "slot": {
+            "type": ["object", "null"],
+            "properties": {
+              "phase": {
+                "enum": ["planning", "execution", "cursor_wait", "delivery_wait", null]
+              },
+              "planning_ms": { "type": "integer" },
+              "execution_ms": { "type": "integer" },
+              "cursor_wait_ms": { "type": "integer" },
+              "delivery_wait_ms": { "type": "integer" }
+            }
+          },
           "rows": { "type": "integer" },
           "batches": { "type": "integer" },
           "delivered_rows": { "type": "integer" },

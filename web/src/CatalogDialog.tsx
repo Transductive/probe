@@ -58,7 +58,7 @@ function PropertiesField() {
   return (
     <label className="catalog-field">
       <span>
-        Additional properties <small>optional</small>
+        Additional Properties <small>optional</small>
       </span>
       <textarea
         name="properties"
@@ -90,18 +90,18 @@ export default function CatalogDialog({
   const [error, setError] = useState("");
   const heading =
     target.kind === "catalog"
-      ? "Add catalog"
+      ? "Add Catalog"
       : target.kind === "database"
-        ? "Add database"
-        : "Add table";
+        ? "Add Database"
+        : "Add Table";
   const action =
     target.kind === "catalog"
-      ? "Register catalog"
+      ? "Register Catalog"
       : target.kind === "database"
-        ? "Create database"
+        ? "Create Database"
         : tableMode === "register"
-          ? "Register table"
-          : "Create table";
+          ? "Register Table"
+          : "Create Table";
 
   useEffect(() => {
     const element = dialog.current;
@@ -194,7 +194,7 @@ export default function CatalogDialog({
           <button
             type="button"
             className="catalog-icon-button"
-            aria-label="Close dialog"
+            aria-label="Close Dialog"
             onClick={onClose}
             disabled={saving}
           >
@@ -221,7 +221,7 @@ export default function CatalogDialog({
           {target.kind === "catalog" && (
             <>
               <label className="catalog-field">
-                <span>Catalog type</span>
+                <span>Catalog Type</span>
                 <select
                   value={kind}
                   onChange={(event) =>
@@ -234,7 +234,7 @@ export default function CatalogDialog({
               </label>
               {kind === "rest" ? (
                 <label className="catalog-field">
-                  <span>REST endpoint</span>
+                  <span>REST Endpoint</span>
                   <input
                     name="uri"
                     type="url"
@@ -246,7 +246,7 @@ export default function CatalogDialog({
                 <div className="catalog-form-grid">
                   <label className="catalog-field">
                     <span>
-                      AWS region <small>optional</small>
+                      AWS Region <small>optional</small>
                     </span>
                     <input
                       name="region"
@@ -278,7 +278,7 @@ export default function CatalogDialog({
                 />
               </label>
               <details className="catalog-advanced">
-                <summary>Connection properties</summary>
+                <summary>Connection Properties</summary>
                 <PropertiesField />
               </details>
             </>
@@ -287,22 +287,22 @@ export default function CatalogDialog({
           {target.kind === "table" && (
             <>
               <label className="catalog-field">
-                <span>Table operation</span>
+                <span>Table Operation</span>
                 <select
                   value={tableMode}
                   onChange={(event) =>
                     setTableMode(event.target.value as "create" | "register")
                   }
                 >
-                  <option value="create">Create empty Iceberg table</option>
+                  <option value="create">Create Empty Iceberg Table</option>
                   <option value="register">
-                    Register existing Iceberg table
+                    Register Existing Iceberg Table
                   </option>
                 </select>
               </label>
               {tableMode === "register" ? (
                 <label className="catalog-field">
-                  <span>Metadata location</span>
+                  <span>Metadata Location</span>
                   <input
                     name="metadata_location"
                     required
@@ -316,7 +316,7 @@ export default function CatalogDialog({
               ) : (
                 <>
                   <label className="catalog-field">
-                    <span>Iceberg schema (JSON)</span>
+                    <span>Iceberg Schema (JSON)</span>
                     <textarea
                       name="schema"
                       rows={10}
@@ -335,7 +335,7 @@ export default function CatalogDialog({
                     </summary>
                     <label className="catalog-field">
                       <span>
-                        Table location <small>optional</small>
+                        Table Location <small>optional</small>
                       </span>
                       <input
                         name="location"
@@ -345,7 +345,7 @@ export default function CatalogDialog({
                     </label>
                     <label className="catalog-field">
                       <span>
-                        Partition spec (JSON) <small>optional</small>
+                        Partition Spec (JSON) <small>optional</small>
                       </span>
                       <textarea
                         name="partition_spec"
@@ -356,7 +356,7 @@ export default function CatalogDialog({
                     </label>
                     <label className="catalog-field">
                       <span>
-                        Sort order (JSON) <small>optional</small>
+                        Sort Order (JSON) <small>optional</small>
                       </span>
                       <textarea
                         name="sort_order"

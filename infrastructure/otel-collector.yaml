@@ -14,7 +14,7 @@ exporters:
   prometheus:
     endpoint: 0.0.0.0:9464
     resource_constant_labels:
-      included: [service.name]
+      included: [service.name, service.instance.id, probe.backend.uuid]
   otlp_http/loki:
     endpoint: http://loki:3100/otlp
 

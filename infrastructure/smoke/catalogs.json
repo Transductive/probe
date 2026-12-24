@@ -1,0 +1,19 @@
+[
+  {
+    "name": "polaris",
+    "kind": "rest",
+    "properties": {
+      "uri": "http://polaris:8181/api/catalog",
+      "warehouse": "probe_smoke",
+      "credential": "root:probe-smoke-catalog-secret",
+      "rest.auth.type": "oauth2",
+      "scope": "PRINCIPAL_ROLE:ALL",
+      "header.Polaris-Realm": "POLARIS",
+      "s3.endpoint": "http://rustfs:9000",
+      "s3.region": "us-west-2",
+      "s3.path-style-access": "true",
+      "s3.access-key-id": "probe-smoke-root",
+      "s3.secret-access-key": "probe-smoke-storage-secret"
+    }
+  }
+]

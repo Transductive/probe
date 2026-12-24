@@ -1,25 +1,31 @@
 use std::{pin::Pin, sync::Arc};
 
+use arrow::ipc::writer::IpcWriteOptions;
 use arrow_flight::{
     Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo,
     HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaAsIpc, SchemaResult, Ticket,
     encode::FlightDataEncoderBuilder, error::FlightError, flight_descriptor::DescriptorType,
     flight_service_server::FlightService,
 };
-use datafusion::arrow::ipc::writer::IpcWriteOptions;
 use futures::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
-use crate::{
-    App,
-    activity::{DeliveryChannel, QueryClient},
-    engine::{AdmissionRejected, QueryRequest},
-    results::Batches,
+use crate::contract::{
+    DeliveryChannel, ErrorKind, QueryCall, QueryClient, QueryIdentity, QueryRequest, QueryService,
+    ServiceError,
 };
 
 type FlightStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
-pub struct Flight(pub Arc<App>);
+pub struct Flight {
+    queries: Arc<dyn QueryService>,
+}
+
+impl Flight {
+    pub fn new(queries: Arc<dyn QueryService>) -> Self {
+        Self { queries }
+    }
+}
 
 fn query(descriptor: &FlightDescriptor) -> Result<QueryRequest, Status> {
     if descriptor.r#type != DescriptorType::Cmd as i32 {
@@ -31,11 +37,20 @@ fn query(descriptor: &FlightDescriptor) -> Result<QueryRequest, Status> {
         .map_err(|error| Status::invalid_argument(error.to_string()))
 }
 
-fn query_error(error: anyhow::Error) -> Status {
-    if error.is::<AdmissionRejected>() {
-        Status::resource_exhausted(error.to_string())
-    } else {
-        Status::invalid_argument(error.to_string())
+fn query_error(error: ServiceError) -> Status {
+    let message = error.message;
+    match error.kind {
+        ErrorKind::ResourceExhausted | ErrorKind::CursorCapacity => {
+            Status::resource_exhausted(message)
+        }
+        ErrorKind::Unavailable | ErrorKind::Upstream => Status::unavailable(message),
+        ErrorKind::DeadlineExceeded => Status::deadline_exceeded(message),
+        ErrorKind::Cancelled => Status::cancelled(message),
+        ErrorKind::NotFound => Status::not_found(message),
+        ErrorKind::Conflict => Status::already_exists(message),
+        ErrorKind::Unsupported => Status::unimplemented(message),
+        ErrorKind::Internal => Status::internal(message),
+        ErrorKind::InvalidArgument | ErrorKind::InvalidPayload => Status::invalid_argument(message),
     }
 }
 
@@ -51,6 +66,26 @@ fn query_client<T>(request: &Request<T>) -> QueryClient {
             .get("user-agent")
             .and_then(|value| value.to_str().ok()),
     )
+}
+
+fn with_query_metadata<T>(
+    mut response: Response<T>,
+    identity: &QueryIdentity,
+) -> Result<Response<T>, Status> {
+    for (name, value) in [
+        ("x-probe-query-id", identity.query_id.clone()),
+        ("x-probe-engine-id", identity.engine_id.to_string()),
+        ("x-probe-engine-uuid", identity.engine_uuid.to_string()),
+        ("x-probe-backend-uuid", identity.backend_uuid.to_string()),
+    ] {
+        response.metadata_mut().insert(
+            name,
+            value
+                .parse()
+                .map_err(|_| Status::internal("invalid query identity"))?,
+        );
+    }
+    Ok(response)
 }
 
 #[tonic::async_trait]
@@ -69,27 +104,32 @@ impl FlightService for Flight {
     ) -> Result<Response<FlightInfo>, Status> {
         let client = query_client(&request);
         let descriptor = request.into_inner();
-        let stream = self
-            .0
-            .pool
-            .execute(query(&descriptor)?, "flight", client)
+        let cursor = self
+            .queries
+            .open_cursor(QueryCall {
+                request: query(&descriptor)?,
+                origin: DeliveryChannel::Flight,
+                client,
+            })
             .await
             .map_err(query_error)?;
-        let batches = Batches::new(stream);
-        let info = FlightInfo::new()
-            .try_with_schema(&batches.schema())
-            .map_err(|error| Status::internal(error.to_string()))?
-            .with_descriptor(descriptor)
-            .with_total_records(-1)
-            .with_total_bytes(-1);
-        let id = self
-            .0
-            .cursors
-            .insert(batches)
-            .map_err(|error| Status::resource_exhausted(error.to_string()))?;
-        Ok(Response::new(info.with_endpoint(
-            FlightEndpoint::new().with_ticket(Ticket::new(id)),
-        )))
+        let info = match FlightInfo::new().try_with_schema(&cursor.schema) {
+            Ok(info) => info,
+            Err(error) => {
+                // Release the unadvertised cursor when a response cannot be encoded.
+                let _ = self.queries.claim_cursor(&cursor.token).await;
+                return Err(Status::internal(error.to_string()));
+            }
+        }
+        .with_descriptor(descriptor)
+        .with_total_records(-1)
+        .with_total_bytes(-1);
+        with_query_metadata(
+            Response::new(
+                info.with_endpoint(FlightEndpoint::new().with_ticket(Ticket::new(cursor.token))),
+            ),
+            &cursor.identity,
+        )
     }
 
     async fn do_get(
@@ -99,25 +139,23 @@ impl FlightService for Flight {
         let ticket = request.into_inner();
         let id = std::str::from_utf8(&ticket.ticket)
             .map_err(|_| Status::invalid_argument("invalid ticket"))?;
-        let mut batches = self
-            .0
-            .cursors
-            .take(id)
-            .ok_or_else(|| Status::not_found("cursor missing, expired, or already consumed"))?;
-        let schema = batches.schema();
+        let mut batches = self.queries.claim_cursor(id).await.map_err(query_error)?;
+        let identity = batches.identity();
+        let schema = batches.schema.clone();
         let stream = async_stream::stream! {
-            while let Some(batch) = batches.next().await {
+            while let Some(batch) = batches.source.next().await {
                 if let Ok(batch) = &batch {
-                    batches.delivered(DeliveryChannel::Flight, batch.num_rows(), 1);
+                    batches.source.delivered(DeliveryChannel::Flight, batch.num_rows(), 1);
                 }
-                yield batch.map_err(|error| FlightError::from(Status::internal(error.to_string())));
+                yield batch.map_err(|error| FlightError::from(query_error(error)));
             }
         };
         let stream = FlightDataEncoderBuilder::new()
             .with_schema(schema)
             .build(stream)
             .map(|result| result.map_err(Status::from));
-        Ok(Response::new(Box::pin(stream)))
+        let stream: FlightStream<FlightData> = Box::pin(stream);
+        with_query_metadata(Response::new(stream), &identity)
     }
 
     async fn get_schema(
@@ -125,13 +163,15 @@ impl FlightService for Flight {
         request: Request<FlightDescriptor>,
     ) -> Result<Response<SchemaResult>, Status> {
         let client = query_client(&request);
-        let stream = self
-            .0
-            .pool
-            .execute(query(request.get_ref())?, "flight", client)
+        let schema = self
+            .queries
+            .schema(QueryCall {
+                request: query(request.get_ref())?,
+                origin: DeliveryChannel::Flight,
+                client,
+            })
             .await
             .map_err(query_error)?;
-        let schema = stream.schema();
         let result = SchemaResult::try_from(SchemaAsIpc::new(&schema, &IpcWriteOptions::default()))
             .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(result))

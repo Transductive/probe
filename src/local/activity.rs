@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
-    net::SocketAddr,
+    hash::{DefaultHasher, Hash, Hasher},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
@@ -12,31 +12,12 @@ use serde::Serialize;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::contract::{DeliveryChannel, QueryClient, WorkloadCounters};
+
 const HISTORY_LIMIT: usize = 128;
 const EVENT_CAPACITY: usize = 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(75);
 const SQL_DETAIL_LIMIT: usize = 64 * 1024;
-
-#[derive(Clone, Default, Serialize)]
-pub struct QueryClient {
-    remote_addr: Option<String>,
-    client_id: Option<String>,
-    user_agent: Option<String>,
-}
-
-impl QueryClient {
-    pub fn new(
-        remote_addr: Option<SocketAddr>,
-        client_id: Option<&str>,
-        user_agent: Option<&str>,
-    ) -> Self {
-        Self {
-            remote_addr: remote_addr.map(|addr| addr.to_string()),
-            client_id: client_id.map(|value| value.chars().take(256).collect()),
-            user_agent: user_agent.map(|value| value.chars().take(512).collect()),
-        }
-    }
-}
 
 struct QueryInput {
     sql: String,
@@ -66,18 +47,91 @@ pub enum QueryStatus {
     Rejected,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotPhase {
+    Planning,
+    Execution,
+    CursorWait,
+    DeliveryWait,
+}
+
+impl SlotPhase {
+    pub const ALL: [Self; 4] = [
+        Self::Planning,
+        Self::Execution,
+        Self::CursorWait,
+        Self::DeliveryWait,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Planning => "planning",
+            Self::Execution => "execution",
+            Self::CursorWait => "cursor_wait",
+            Self::DeliveryWait => "delivery_wait",
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct SlotClock {
+    phase: Option<(SlotPhase, Instant)>,
+    elapsed: [Duration; SlotPhase::ALL.len()],
+}
+
+impl SlotClock {
+    fn set_phase(&mut self, phase: Option<SlotPhase>) {
+        if self.phase.map(|(current, _)| current) == phase {
+            return;
+        }
+        let now = Instant::now();
+        if let Some((current, since)) = self.phase {
+            self.elapsed[current as usize] += now.duration_since(since);
+        }
+        self.phase = phase.map(|phase| (phase, now));
+    }
+
+    fn snapshot(&self) -> SlotTiming {
+        let mut elapsed = self.elapsed;
+        if let Some((phase, since)) = self.phase {
+            elapsed[phase as usize] += since.elapsed();
+        }
+        SlotTiming {
+            phase: self.phase.map(|(phase, _)| phase),
+            planning_ms: elapsed[SlotPhase::Planning as usize].as_millis() as u64,
+            execution_ms: elapsed[SlotPhase::Execution as usize].as_millis() as u64,
+            cursor_wait_ms: elapsed[SlotPhase::CursorWait as usize].as_millis() as u64,
+            delivery_wait_ms: elapsed[SlotPhase::DeliveryWait as usize].as_millis() as u64,
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct SlotTiming {
+    phase: Option<SlotPhase>,
+    planning_ms: u64,
+    execution_ms: u64,
+    cursor_wait_ms: u64,
+    delivery_wait_ms: u64,
+}
+
 #[derive(Clone, Serialize)]
 pub struct QueryActivity {
     id: String,
+    backend_uuid: Uuid,
     transport: &'static str,
     catalog: String,
     database: String,
     status: QueryStatus,
     engine_id: Option<usize>,
+    engine_uuid: Option<Uuid>,
     received_at_ms: u64,
     updated_at_ms: u64,
     queue_ms: Option<u64>,
     duration_ms: Option<u64>,
+    stop_reason: Option<&'static str>,
+    slot: Option<SlotTiming>,
     rows: u64,
     batches: u64,
     delivered_rows: u64,
@@ -85,12 +139,15 @@ pub struct QueryActivity {
     delivery_channel: Option<DeliveryChannel>,
     #[serde(skip)]
     input: Option<Arc<QueryInput>>,
+    #[serde(skip)]
+    slot_clock: SlotClock,
 }
 
 impl QueryActivity {
     fn public(&self) -> Self {
         let mut activity = self.clone();
         activity.input = None;
+        activity.slot = self.engine_id.map(|_| self.slot_clock.snapshot());
         activity
     }
 }
@@ -108,24 +165,6 @@ pub struct ActivitySnapshot {
     recent: Vec<QueryActivity>,
     active: Vec<QueryActivity>,
     delivery: Vec<DeliverySnapshot>,
-}
-
-#[derive(Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum DeliveryChannel {
-    Http,
-    Graphql,
-    GraphqlSubscription,
-    Flight,
-}
-
-impl DeliveryChannel {
-    const ALL: [Self; 4] = [
-        Self::Http,
-        Self::Graphql,
-        Self::GraphqlSubscription,
-        Self::Flight,
-    ];
 }
 
 #[derive(Default)]
@@ -169,6 +208,7 @@ pub struct ActivityLog {
     rejected: AtomicU64,
     rows: AtomicU64,
     batches: AtomicU64,
+    query_mix: [AtomicU64; 32],
     recent: Mutex<VecDeque<Arc<Mutex<QueryActivity>>>>,
     active: Mutex<HashMap<String, Weak<Mutex<QueryActivity>>>>,
     delivery: [DeliveryCounter; 4],
@@ -187,6 +227,7 @@ impl Default for ActivityLog {
             rejected: AtomicU64::default(),
             rows: AtomicU64::default(),
             batches: AtomicU64::default(),
+            query_mix: Default::default(),
             recent: Mutex::default(),
             active: Mutex::default(),
             delivery: Default::default(),
@@ -232,6 +273,20 @@ fn now_ms() -> u64 {
 }
 
 impl ActivityLog {
+    pub fn workload_counters(&self) -> WorkloadCounters {
+        WorkloadCounters {
+            submitted: self.submitted.load(Ordering::Relaxed),
+            admitted: self.admitted.load(Ordering::Relaxed),
+            completed: self.completed.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+            cancelled: self.cancelled.load(Ordering::Relaxed),
+            rows: self.rows.load(Ordering::Relaxed),
+            batches: self.batches.load(Ordering::Relaxed),
+            query_mix: std::array::from_fn(|index| self.query_mix[index].load(Ordering::Relaxed)),
+            ..Default::default()
+        }
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<FlowEvent> {
         self.events.subscribe()
     }
@@ -250,6 +305,7 @@ impl ActivityLog {
 
     pub fn begin(
         self: &Arc<Self>,
+        backend_uuid: Uuid,
         transport: &'static str,
         catalog: &str,
         database: &str,
@@ -257,19 +313,27 @@ impl ActivityLog {
         client: QueryClient,
     ) -> QueryTrace {
         let now = now_ms();
+        let mut fingerprint = DefaultHasher::new();
+        (catalog, database, sql).hash(&mut fingerprint);
+        let bucket = fingerprint.finish() as usize % self.query_mix.len();
+        self.query_mix[bucket].fetch_add(1, Ordering::Relaxed);
         let id = Uuid::new_v4().to_string();
         let sql_end = sql.floor_char_boundary(SQL_DETAIL_LIMIT.min(sql.len()));
         let entry = Arc::new(Mutex::new(QueryActivity {
             id: id.clone(),
+            backend_uuid,
             transport,
             catalog: catalog.chars().take(128).collect(),
             database: database.chars().take(128).collect(),
             status: QueryStatus::Received,
             engine_id: None,
+            engine_uuid: None,
             received_at_ms: now,
             updated_at_ms: now,
             queue_ms: None,
             duration_ms: None,
+            stop_reason: None,
+            slot: None,
             rows: 0,
             batches: 0,
             delivered_rows: 0,
@@ -280,6 +344,7 @@ impl ActivityLog {
                 truncated: sql_end < sql.len(),
                 client,
             })),
+            slot_clock: SlotClock::default(),
         }));
         let mut recent = self.recent.lock().unwrap();
         recent.push_front(entry.clone());
@@ -364,6 +429,24 @@ impl ActivityLog {
             client: input.client.clone(),
         })
     }
+
+    pub fn slot_counts(&self, engine_count: usize) -> Vec<[u64; SlotPhase::ALL.len()]> {
+        let entries: Vec<_> = self
+            .active
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let mut counts = vec![[0; SlotPhase::ALL.len()]; engine_count];
+        for entry in entries {
+            let entry = entry.lock().unwrap();
+            if let (Some(engine), Some((phase, _))) = (entry.engine_id, entry.slot_clock.phase) {
+                counts[engine][phase as usize] += 1;
+            }
+        }
+        counts
+    }
 }
 
 pub struct QueryTrace {
@@ -395,14 +478,20 @@ impl QueryTrace {
         self.log.state(&entry);
     }
 
-    pub fn assign(&self, engine_id: usize) {
+    pub fn assign(&self, engine_id: usize, engine_uuid: Uuid) {
         let mut entry = self.entry.lock().unwrap();
         entry.engine_id = Some(engine_id);
+        entry.engine_uuid = Some(engine_uuid);
         entry.queue_ms = Some(self.started.elapsed().as_millis() as u64);
         entry.status = QueryStatus::Planning;
+        entry.slot_clock.set_phase(Some(SlotPhase::Planning));
         entry.updated_at_ms = now_ms();
         self.log.admitted.fetch_add(1, Ordering::Relaxed);
         self.log.state(&entry);
+    }
+
+    pub fn slot_phase(&self, phase: SlotPhase) {
+        self.entry.lock().unwrap().slot_clock.set_phase(Some(phase));
     }
 
     pub fn batch(&mut self, rows: u64) {
@@ -424,8 +513,16 @@ impl QueryTrace {
     }
 
     pub fn finish(&mut self, status: QueryStatus) {
+        self.finish_with_reason(status, None);
+    }
+
+    pub fn finish_with_reason(
+        &mut self,
+        status: QueryStatus,
+        reason: Option<&'static str>,
+    ) -> [Duration; SlotPhase::ALL.len()] {
         if self.finished {
-            return;
+            return self.entry.lock().unwrap().slot_clock.elapsed;
         }
         let counter = match status {
             QueryStatus::Completed => &self.log.completed,
@@ -442,12 +539,15 @@ impl QueryTrace {
                 batches,
             });
         }
+        entry.slot_clock.set_phase(None);
         entry.status = status;
+        entry.stop_reason = reason;
         entry.updated_at_ms = now_ms();
         entry.duration_ms = Some(self.started.elapsed().as_millis() as u64);
         self.finished = true;
         self.log.state(&entry);
         self.log.active.lock().unwrap().remove(&entry.id);
+        entry.slot_clock.elapsed
     }
 }
 
@@ -461,6 +561,27 @@ pub struct DeliveryTrace {
 }
 
 impl DeliveryTrace {
+    pub fn mark_cursor(&self, waiting: bool) {
+        let mut entry = self.entry.lock().unwrap();
+        if matches!(
+            entry.status,
+            QueryStatus::Streaming | QueryStatus::AwaitingCursor
+        ) {
+            entry.status = if waiting {
+                QueryStatus::AwaitingCursor
+            } else {
+                QueryStatus::Streaming
+            };
+            entry.slot_clock.set_phase(Some(if waiting {
+                SlotPhase::CursorWait
+            } else {
+                SlotPhase::DeliveryWait
+            }));
+            entry.updated_at_ms = now_ms();
+            self.log.state(&entry);
+        }
+    }
+
     pub fn record(&mut self, channel: DeliveryChannel, rows: u64, batches: u64) {
         if batches == 0 {
             return;

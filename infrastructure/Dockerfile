@@ -8,23 +8,34 @@ RUN --mount=type=cache,target=/pnpm/store pnpm install --frozen-lockfile --store
 COPY web/ ./
 RUN pnpm build
 
-FROM rust:1.100.1-bookworm AS build
+FROM rust:1.100.1-bookworm AS rust-source
 WORKDIR /work
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+
+FROM rust-source AS test
+RUN rustup component add rustfmt && cargo fmt --all --check
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/work/target \
-    cargo build --locked -j 6 && cp target/debug/probe /probe
+    cargo test --locked -j 2 && \
+    cargo test --locked --no-default-features --lib -j 2 && \
+    cargo test --locked --no-default-features --features monitor --lib -j 2
 
-FROM debian:bookworm-slim
-RUN apt-get update -qq && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+FROM rust-source AS build
+ARG PROBE_BUILD_PROFILE=release
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/work/target \
+    cargo build --locked --profile "$PROBE_BUILD_PROFILE" -j 4 && \
+    if [ "$PROBE_BUILD_PROFILE" = dev ]; then cp target/debug/probe /probe; else cp "target/$PROBE_BUILD_PROFILE/probe" /probe; fi
+RUN install -d -o 65532 -g 65532 -m 0755 /runtime-data
+
+FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /probe /usr/local/bin/probe
 COPY --from=ui /web/dist /usr/local/share/probe/ui
-COPY config/catalogs.json /etc/probe/catalogs.json
-RUN mkdir -p /var/lib/probe && chown 65532:65532 /var/lib/probe
+COPY --from=build --chown=65532:65532 /runtime-data /var/lib/probe
 ENV PROBE_UI_DIR=/usr/local/share/probe/ui \
-    PROBE_CATALOG_CONFIG=/etc/probe/catalogs.json \
-    PROBE_CATALOG_REGISTRY=/var/lib/probe/catalogs.runtime.json
+    PROBE_CATALOG_REGISTRY=/var/lib/probe/catalogs.runtime.json \
+    PROBE_MONITOR_STATE_FILE=/var/lib/probe/monitor.runtime.json
 USER 65532:65532
 EXPOSE 8080 50051
 ENTRYPOINT ["/usr/local/bin/probe"]

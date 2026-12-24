@@ -6,7 +6,7 @@ export default function HttpDocs() {
       <div className="page-heading">
         <div>
           <a className="back-link" href="#/docs">
-            API reference
+            API Reference
           </a>
           <h1>HTTP API</h1>
           <p>

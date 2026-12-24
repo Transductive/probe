@@ -22,6 +22,8 @@ export interface ResultProgress {
   bytes: number;
   queryId: string;
   engineId: number | null;
+  engineUuid: string | null;
+  backendUuid: string | null;
 }
 export interface StreamResult extends ResultProgress {
   arrow: Blob | null;
@@ -221,6 +223,8 @@ export async function streamQuery(
     bytes: 0,
     queryId: response.headers.get("x-probe-query-id") ?? "",
     engineId: engine === null ? null : Number(engine),
+    engineUuid: response.headers.get("x-probe-engine-uuid"),
+    backendUuid: response.headers.get("x-probe-backend-uuid"),
   };
   let parts: Uint8Array<ArrayBuffer>[] | null = [];
   const tail = new Uint8Array(8);
@@ -293,6 +297,21 @@ function ndjsonRow(vectors: (Vector | null)[], keys: string[], row: number) {
   return `{${keys.map((key, column) => `${key}:${encodeVectorValue(vectors[column], row)}`).join(",")}}\n`;
 }
 
+function jsonColumnNames(fields: Field[]): string[] {
+  const originals = new Set(fields.map((field) => field.name));
+  const occurrences = new Map<string, number>();
+  return fields.map(({ name }) => {
+    let occurrence = (occurrences.get(name) ?? 0) + 1;
+    if (occurrence === 1) {
+      occurrences.set(name, occurrence);
+      return name;
+    }
+    while (originals.has(`${name}_${occurrence}`)) occurrence++;
+    occurrences.set(name, occurrence);
+    return `${name}_${occurrence}`;
+  });
+}
+
 export async function ndjsonDownload(
   arrow: Blob,
   signal: AbortSignal,
@@ -306,9 +325,7 @@ export async function ndjsonDownload(
       const vectors = batch.schema.fields.map((_, index) =>
         batch.getChildAt(index),
       );
-      const keys = batch.schema.fields.map((field) =>
-        JSON.stringify(field.name),
-      );
+      const keys = jsonColumnNames(batch.schema.fields).map((name) => JSON.stringify(name));
       for (let offset = 0; offset < batch.numRows;) {
         signal.throwIfAborted();
         let text = "";

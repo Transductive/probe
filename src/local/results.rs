@@ -1,60 +1,24 @@
 use std::{
     collections::{HashMap, VecDeque},
-    sync::Mutex,
+    sync::{Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
 
 use anyhow::{Result, bail};
-use datafusion::arrow::{
-    datatypes::SchemaRef,
-    json::writer::{JsonArray, LineDelimited, WriterBuilder},
-    record_batch::RecordBatch,
-};
-use serde::Serialize;
+use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 use uuid::Uuid;
 
-use crate::{activity::DeliveryChannel, engine::QueryStream};
+use crate::{
+    contract::{DeliveryChannel, QueryIdentity},
+    encoding::ndjson,
+};
 
-#[derive(Clone, Serialize, async_graphql::SimpleObject)]
-pub struct Column {
-    pub name: String,
-    pub data_type: String,
-    pub nullable: bool,
-}
-
-pub fn columns(schema: &SchemaRef) -> Vec<Column> {
-    schema
-        .fields()
-        .iter()
-        .map(|field| Column {
-            name: field.name().clone(),
-            data_type: field.data_type().to_string(),
-            nullable: field.is_nullable(),
-        })
-        .collect()
-}
-
-pub fn json_rows(batch: &RecordBatch) -> Result<Vec<serde_json::Value>> {
-    let mut writer = WriterBuilder::new()
-        .with_explicit_nulls(true)
-        .build::<_, JsonArray>(Vec::new());
-    writer.write(batch)?;
-    writer.finish()?;
-    Ok(serde_json::from_slice(&writer.into_inner())?)
-}
-
-pub fn ndjson(batch: &RecordBatch) -> Result<Vec<u8>> {
-    let mut writer = WriterBuilder::new()
-        .with_explicit_nulls(true)
-        .build::<_, LineDelimited>(Vec::new());
-    writer.write(batch)?;
-    writer.finish()?;
-    Ok(writer.into_inner())
-}
+use super::engine::QueryStream;
 
 pub struct Batches {
     schema: SchemaRef,
     buffered: VecDeque<RecordBatch>,
+    buffered_bytes: u64,
     stream: QueryStream,
 }
 
@@ -63,6 +27,7 @@ impl Batches {
         Self {
             schema: stream.schema(),
             buffered: VecDeque::new(),
+            buffered_bytes: 0,
             stream,
         }
     }
@@ -79,13 +44,40 @@ impl Batches {
         self.stream.engine_id
     }
 
+    pub fn engine_uuid(&self) -> Uuid {
+        self.stream.engine_uuid
+    }
+    pub fn backend_uuid(&self) -> Uuid {
+        self.stream.backend_uuid
+    }
+    pub fn identity(&self) -> QueryIdentity {
+        QueryIdentity {
+            query_id: self.query_id().to_owned(),
+            engine_id: self.engine_id(),
+            engine_uuid: self.engine_uuid(),
+            backend_uuid: self.backend_uuid(),
+        }
+    }
+
     pub fn delivered(&mut self, channel: DeliveryChannel, rows: usize, batches: usize) {
         self.stream.delivered(channel, rows, batches);
     }
 
     pub async fn next(&mut self) -> Option<Result<RecordBatch>> {
         match self.buffered.pop_front() {
-            Some(batch) => Some(Ok(batch)),
+            Some(batch) => {
+                let bytes = batch.get_array_memory_size() as u64;
+                self.buffered_bytes -= bytes;
+                self.stream
+                    .buffered_result_bytes
+                    .fetch_sub(bytes, Ordering::Relaxed);
+                if let Err(error) = self.stream.check_open().await {
+                    self.buffered.clear();
+                    self.release_buffered_bytes();
+                    return Some(Err(error));
+                }
+                Some(Ok(batch))
+            }
             None => self.stream.next().await,
         }
     }
@@ -101,7 +93,12 @@ impl Batches {
         while let Some(batch) = self.stream.next().await {
             let batch = batch?;
             rows = rows.saturating_add(batch.num_rows());
-            bytes = bytes.saturating_add(batch.get_array_memory_size());
+            let batch_bytes = batch.get_array_memory_size();
+            bytes = bytes.saturating_add(batch_bytes);
+            self.buffered_bytes += batch_bytes as u64;
+            self.stream
+                .buffered_result_bytes
+                .fetch_add(batch_bytes as u64, Ordering::Relaxed);
             self.buffered.push_back(batch);
             if rows > max_rows || bytes > max_bytes {
                 return Ok(Preview::Cursor(self));
@@ -118,6 +115,18 @@ impl Batches {
             }
         }
         Ok(Preview::Inline(self))
+    }
+
+    fn release_buffered_bytes(&mut self) {
+        self.stream
+            .buffered_result_bytes
+            .fetch_sub(std::mem::take(&mut self.buffered_bytes), Ordering::Relaxed);
+    }
+}
+
+impl Drop for Batches {
+    fn drop(&mut self) {
+        self.release_buffered_bytes();
     }
 }
 
@@ -194,5 +203,9 @@ impl Cursors {
             .lock()
             .expect("cursor lock poisoned")
             .retain(|_, entry| entry.expires > now);
+    }
+
+    pub fn clear(&self) {
+        self.entries.lock().unwrap().clear();
     }
 }

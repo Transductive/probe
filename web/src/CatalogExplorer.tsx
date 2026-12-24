@@ -25,7 +25,7 @@ import "./catalogs.css";
 import { useCollection, type Resource } from "./useCollection";
 
 const kindLabels: Record<CatalogSummary["kind"], string> = {
-  local: "Local development",
+  local: "Local Development",
   rest: "Iceberg REST",
   glue: "AWS Glue",
 };
@@ -187,7 +187,7 @@ export default function CatalogExplorer() {
           <div className="eyebrow">
             <Database size={14} /> Metadata
           </div>
-          <h1>Catalog explorer</h1>
+          <h1>Catalog Explorer</h1>
           <p>Browse and manage Iceberg catalogs, databases and tables.</p>
         </div>
         <div className="catalog-actions">
@@ -203,7 +203,7 @@ export default function CatalogExplorer() {
             className="primary-button"
             onClick={() => setDialog({ kind: "catalog" })}
           >
-            <Plus size={17} /> Add catalog
+            <Plus size={17} /> Add Catalog
           </button>
         </div>
       </div>
@@ -264,10 +264,10 @@ export default function CatalogExplorer() {
                 catalog &&
                 setDialog({ kind: "database", catalog: catalog.name })
               }
-              aria-label="Add database"
+              aria-label="Add Database"
               title={
                 writable
-                  ? "Add database"
+                  ? "Add Database"
                   : "Select an Iceberg catalog to add a database"
               }
             >
@@ -322,10 +322,10 @@ export default function CatalogExplorer() {
               type="button"
               className="catalog-add-button"
               disabled={!writable || !database}
-              aria-label="Add table"
+              aria-label="Add Table"
               title={
                 writable && database
-                  ? "Add table"
+                  ? "Add Table"
                   : "Select a database in an Iceberg catalog to add a table"
               }
               onClick={() =>
@@ -344,8 +344,8 @@ export default function CatalogExplorer() {
               <input
                 value={tableFilter}
                 onChange={(event) => setTableFilter(event.target.value)}
-                aria-label="Filter tables"
-                placeholder="Filter tables"
+                aria-label="Filter Tables"
+                placeholder="Filter Tables"
               />
             </label>
           )}
@@ -364,8 +364,8 @@ export default function CatalogExplorer() {
                 <a
                   className="catalog-row catalog-selectable"
                   href={`#/sql?${new URLSearchParams({ catalog: catalog!.name, database: database!, table: name })}`}
-                  aria-label={`Query table ${name}`}
-                  title="Open table in SQL workspace"
+                  aria-label={`Query Table ${name}`}
+                  title="Open Table in SQL Workspace"
                 >
                   <span className="catalog-row-icon">
                     <Table2 size={17} />

@@ -1,7 +1,11 @@
 /target
 .env
+/infrastructure/.env.*
+!/infrastructure/.env.example
 /config.json
 /config/catalogs.runtime.json
+/config/monitor.runtime.json
+/config/.probe-monitor-*.tmp
 /config/.probe-catalogs-*.tmp
 /web/node_modules
 /web/dist

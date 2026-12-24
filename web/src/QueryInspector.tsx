@@ -8,10 +8,26 @@ import {
   X,
 } from "lucide-react";
 import { requestJson } from "./catalogApi";
-import type { ObservedFlowEvent, QueryActivity, QueryDetail } from "./types";
-import { engineName, eventLabel, transportName } from "./QueryFlow";
+import type {
+  ObservedFlowEvent,
+  QueryActivity,
+  QueryDetail,
+  SlotPhase,
+} from "./types";
+import {
+  engineName,
+  eventLabel,
+  formatEnumLabel,
+  transportName,
+} from "./QueryFlow";
 
 const number = new Intl.NumberFormat("en-US");
+const slotPhases: Record<SlotPhase, string> = {
+  planning: "Planning",
+  execution: "Execution",
+  cursor_wait: "Cursor Wait",
+  delivery_wait: "Delivery Wait",
+};
 const time = (value: number) =>
   new Date(value).toLocaleTimeString([], {
     hour12: false,
@@ -20,9 +36,6 @@ const time = (value: number) =>
     second: "2-digit",
     fractionalSecondDigits: 3,
   });
-const status = (value: string) =>
-  value.replaceAll("_", " ").replace(/^./, (char) => char.toUpperCase());
-
 export default function QueryInspector({
   id,
   query,
@@ -65,6 +78,7 @@ export default function QueryInspector({
     query && (!detail || query.updated_at_ms >= detail.query.updated_at_ms)
       ? query
       : detail?.query;
+  const slot = activity?.slot;
   const timeline = events
     .filter((event) => event.query.id === id)
     .slice(0, 16)
@@ -93,7 +107,7 @@ export default function QueryInspector({
       <header className="query-inspector-header">
         <div>
           <h2 id="query-inspector-title">
-            <Activity size={19} /> Query inspector
+            <Activity size={19} /> Query Inspector
           </h2>
           <p className="mono" title={id}>
             {id}
@@ -102,7 +116,7 @@ export default function QueryInspector({
         <button
           type="button"
           className="query-inspector-close"
-          aria-label="Close query inspector"
+          aria-label="Close Query Inspector"
           onClick={onClose}
         >
           <X size={20} />
@@ -116,11 +130,14 @@ export default function QueryInspector({
                 className={`tag ${activity.status === "completed" ? "teal" : ["failed", "rejected"].includes(activity.status) ? "red" : ["queued", "awaiting_cursor"].includes(activity.status) ? "amber" : "blue"}`}
               >
                 <i />
-                {status(activity.status)}
+                {formatEnumLabel(activity.status)}
               </span>
               <span className="mono muted">
                 {activity.catalog} / {activity.database}
               </span>
+              {activity.stop_reason && (
+                <span className="muted">{formatEnumLabel(activity.stop_reason)}</span>
+              )}
             </div>
             <dl className="query-inspector-metrics">
               <div>
@@ -129,14 +146,17 @@ export default function QueryInspector({
               </div>
               <div>
                 <dt>Engine</dt>
-                <dd>
+                <dd title={activity.engine_uuid ?? undefined}>
                   {activity.engine_id === null
                     ? "Unassigned"
                     : engineName(activity.engine_id)}
+                  {activity.engine_uuid && <small className="mono muted"> · {activity.engine_uuid.slice(0, 8)}</small>}
                 </dd>
               </div>
+              {activity.backend_uuid && <div><dt>Backend UUID</dt><dd className="mono" title={activity.backend_uuid}>{activity.backend_uuid}</dd></div>}
+              {activity.engine_uuid && <div><dt>Engine UUID</dt><dd className="mono" title={activity.engine_uuid}>{activity.engine_uuid}</dd></div>}
               <div>
-                <dt>Admission wait</dt>
+                <dt>Admission Wait</dt>
                 <dd>
                   {activity.queue_ms === null ? "—" : `${activity.queue_ms} ms`}
                 </dd>
@@ -150,23 +170,23 @@ export default function QueryInspector({
                 </dd>
               </div>
               <div>
-                <dt>Rows produced</dt>
+                <dt>Rows Produced</dt>
                 <dd>{number.format(activity.rows)}</dd>
               </div>
               <div>
-                <dt>Batches produced</dt>
+                <dt>Batches Produced</dt>
                 <dd>{number.format(activity.batches)}</dd>
               </div>
               <div>
-                <dt>Rows emitted</dt>
+                <dt>Rows Emitted</dt>
                 <dd>{number.format(activity.delivered_rows)}</dd>
               </div>
               <div>
-                <dt>Batches emitted</dt>
+                <dt>Batches Emitted</dt>
                 <dd>{number.format(activity.delivered_batches)}</dd>
               </div>
               <div>
-                <dt>Output channel</dt>
+                <dt>Output Channel</dt>
                 <dd>
                   {activity.delivery_channel
                     ? transportName(activity.delivery_channel)
@@ -178,6 +198,24 @@ export default function QueryInspector({
                 <dd>{time(activity.received_at_ms)}</dd>
               </div>
             </dl>
+            {slot && (
+              <section className="query-inspector-section">
+                <div className="query-inspector-section-heading">
+                  <h3>Engine Slot Time</h3>
+                  {slot.phase && (
+                    <span className="tag blue">{slotPhases[slot.phase]}</span>
+                  )}
+                </div>
+                <dl className="query-inspector-metrics">
+                  {Object.entries(slotPhases).map(([phase, label]) => (
+                    <div key={phase}>
+                      <dt>{label}</dt>
+                      <dd>{number.format(slot[`${phase as SlotPhase}_ms`])} ms</dd>
+                    </div>
+                  ))}
+                </dl>
+              </section>
+            )}
           </>
         )}
         {error ? (
@@ -198,17 +236,17 @@ export default function QueryInspector({
               </div>
               <dl className="query-client-details">
                 <div>
-                  <dt>Client ID (reported)</dt>
+                  <dt>Client ID (Reported)</dt>
                   <dd>{detail.client.client_id ?? "Not provided"}</dd>
                 </div>
                 <div>
-                  <dt>Peer address</dt>
+                  <dt>Peer Address</dt>
                   <dd className="mono">
                     {detail.client.remote_addr ?? "Unavailable"}
                   </dd>
                 </div>
                 <div>
-                  <dt>User agent</dt>
+                  <dt>User Agent</dt>
                   <dd>{detail.client.user_agent ?? "Not provided"}</dd>
                 </div>
               </dl>
@@ -241,7 +279,7 @@ export default function QueryInspector({
         {timeline.length > 0 && (
           <section className="query-inspector-section">
             <div className="query-inspector-section-heading">
-              <h3>Observed lifecycle</h3>
+              <h3>Observed Lifecycle</h3>
             </div>
             <ol className="query-inspector-timeline">
               {timeline.map((event) => (

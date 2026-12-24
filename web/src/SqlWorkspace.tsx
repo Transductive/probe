@@ -122,7 +122,7 @@ function ResultGrid({
       <div
         className="sql-grid-scroll"
         role="region"
-        aria-label="Query results grid"
+        aria-label="Query Results Grid"
         tabIndex={0}
       >
         <table className="sql-grid">
@@ -189,7 +189,7 @@ function ResultGrid({
             <button
               type="button"
               className="sql-icon-button"
-              aria-label="Previous result page"
+              aria-label="Previous Result Page"
               disabled={current === 0}
               onClick={() => setPage(current - 1)}
             >
@@ -201,7 +201,7 @@ function ResultGrid({
             <button
               type="button"
               className="sql-icon-button"
-              aria-label="Next result page"
+              aria-label="Next Result Page"
               disabled={current === pages - 1}
               onClick={() => setPage(current + 1)}
             >
@@ -395,26 +395,26 @@ export default function SqlWorkspace({ search }: { search: string }) {
       <div className="page-heading">
         <div>
           <div className="eyebrow">
-            <Terminal size={14} /> Query workspace
+            <Terminal size={14} /> Query Workspace
           </div>
-          <h1>SQL workspace</h1>
+          <h1>SQL Workspace</h1>
           <p>Run SQL against Iceberg and inspect streamed Arrow results.</p>
         </div>
         <span className="sql-read-only">
-          <ShieldCheck size={16} /> Read-only queries
+          <ShieldCheck size={16} /> Read-Only Queries
         </span>
       </div>
       <div className="sql-layout">
         <aside className="sql-context">
           <header className="sql-context-header">
             <h2>
-              <Database size={17} /> Query context
+              <Database size={17} /> Query Context
             </h2>
             <button
               type="button"
               className="sql-icon-button"
-              title="Refresh catalog metadata"
-              aria-label="Refresh catalog metadata"
+              title="Refresh Catalog Metadata"
+              aria-label="Refresh Catalog Metadata"
               onClick={() => setRevision((value) => value + 1)}
             >
               <RefreshCw size={15} />
@@ -434,7 +434,7 @@ export default function SqlWorkspace({ search }: { search: string }) {
               >
                 {!catalogList.length && (
                   <option value="">
-                    {catalogs.loading ? "Loading…" : "No catalogs"}
+                    {catalogs.loading ? "Loading…" : "No Catalogs"}
                   </option>
                 )}
                 {catalogList.map((item) => (
@@ -459,7 +459,7 @@ export default function SqlWorkspace({ search }: { search: string }) {
               >
                 {!databaseList.length && (
                   <option value="">
-                    {databases.loading ? "Loading…" : "No databases"}
+                    {databases.loading ? "Loading…" : "No Databases"}
                   </option>
                 )}
                 {databaseList.map((name) => (
@@ -492,7 +492,7 @@ export default function SqlWorkspace({ search }: { search: string }) {
                     <button
                       type="button"
                       onClick={() => openTable(name)}
-                      title={`Generate query for ${name}`}
+                      title={`Generate Query for ${name}`}
                     >
                       <Table2 size={15} />
                       <span>{name}</span>
@@ -510,11 +510,11 @@ export default function SqlWorkspace({ search }: { search: string }) {
             )}
           </div>
           <a className="sql-explorer-link" href="#/catalogs">
-            Catalog explorer <ArrowUpRight size={14} />
+            Catalog Explorer <ArrowUpRight size={14} />
           </a>
         </aside>
         <div className="sql-workbench">
-          <section className="sql-editor-panel" aria-label="SQL query editor">
+          <section className="sql-editor-panel" aria-label="SQL Query Editor">
             <header className="sql-panel-header">
               <div className="sql-panel-title">
                 <FileCode size={18} />
@@ -528,7 +528,7 @@ export default function SqlWorkspace({ search }: { search: string }) {
                   disabled={!canRun}
                   onClick={() => void run()}
                 >
-                  <Play size={15} /> {selected ? "Run selection" : "Run query"}
+                  <Play size={15} /> {selected ? "Run Selection" : "Run Query"}
                 </button>
                 <button
                   className="outline-button sql-cancel"
@@ -554,11 +554,11 @@ export default function SqlWorkspace({ search }: { search: string }) {
               </span>
               <span>
                 <kbd>Ctrl</kbd> + <kbd>Enter</kbd> Run
-                {selected ? " selection" : ""}
+                {selected ? " Selection" : ""}
               </span>
             </footer>
           </section>
-          <section className="sql-results-panel" aria-label="Query results">
+          <section className="sql-results-panel" aria-label="Query Results">
             <header className="sql-panel-header sql-results-header">
               <div className="sql-panel-title">
                 <Table2 size={18} />
@@ -581,7 +581,7 @@ export default function SqlWorkspace({ search }: { search: string }) {
                   }
                 >
                   <ArrowDownToLine size={15} />{" "}
-                  {result.arrow === null ? "Save Arrow (rerun)" : "Arrow IPC"}
+                  {result.arrow === null ? "Save Arrow (Rerun)" : "Arrow IPC"}
                 </button>
                 <button
                   type="button"
@@ -596,7 +596,7 @@ export default function SqlWorkspace({ search }: { search: string }) {
                 >
                   <ArrowDownToLine size={15} />{" "}
                   {result.arrow === null || nativeNdjson
-                    ? "Save NDJSON (rerun)"
+                    ? "Save NDJSON (Rerun)"
                     : "NDJSON"}
                 </button>
               </div>
@@ -622,7 +622,7 @@ export default function SqlWorkspace({ search }: { search: string }) {
                 <span>
                   <Cpu size={14} /> Engine
                 </span>
-                <strong>
+                <strong title={[data?.engineUuid, data?.backendUuid].filter(Boolean).join(" · ") || undefined}>
                   {data?.engineId != null
                     ? `Engine ${String(data.engineId + 1).padStart(2, "0")}`
                     : "—"}

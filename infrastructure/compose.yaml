@@ -2,6 +2,7 @@ name: probe
 
 services:
   probe:
+    image: ${PROBE_IMAGE:-probe-probe}
     build:
       context: ..
       dockerfile: infrastructure/Dockerfile
@@ -9,82 +10,86 @@ services:
       PROBE_HTTP_ADDR: 0.0.0.0:8080
       PROBE_FLIGHT_ADDR: 0.0.0.0:50051
       PROBE_POOL_SIZE: ${PROBE_POOL_SIZE:-3}
+      PROBE_MONITOR_ENDPOINTS: ${PROBE_MONITOR_ENDPOINTS:-}
+      PROBE_MONITOR_INTERVAL_MS: ${PROBE_MONITOR_INTERVAL_MS:-5000}
+      PROBE_MONITOR_WINDOW_MS: ${PROBE_MONITOR_WINDOW_MS:-30000}
+      PROBE_MONITOR_MAX_ENGINES_PER_BACKEND: ${PROBE_MONITOR_MAX_ENGINES_PER_BACKEND:-6}
+      PROBE_MONITOR_PRESSURE_FRACTION: ${PROBE_MONITOR_PRESSURE_FRACTION:-0.8}
+      PROBE_MONITOR_QUEUE_WAIT_TARGET_MS: ${PROBE_MONITOR_QUEUE_WAIT_TARGET_MS:-250}
+      PROBE_MONITOR_REJECTION_FRACTION: ${PROBE_MONITOR_REJECTION_FRACTION:-0.05}
+      PROBE_MONITOR_CPU_THROTTLE_FRACTION: ${PROBE_MONITOR_CPU_THROTTLE_FRACTION:-0.2}
+      PROBE_MONITOR_CONSUMER_WAIT_FRACTION: ${PROBE_MONITOR_CONSUMER_WAIT_FRACTION:-0.7}
+      PROBE_MONITOR_MIN_OBSERVATIONS: ${PROBE_MONITOR_MIN_OBSERVATIONS:-10}
+      PROBE_MONITOR_WORKLOAD_TOLERANCE: ${PROBE_MONITOR_WORKLOAD_TOLERANCE:-0.25}
+      PROBE_MONITOR_MIN_MARGINAL_EFFICIENCY: ${PROBE_MONITOR_MIN_MARGINAL_EFFICIENCY:-0.5}
+      PROBE_MONITOR_BASELINE_MAX_AGE_SECONDS: ${PROBE_MONITOR_BASELINE_MAX_AGE_SECONDS:-86400}
+      PROBE_MONITOR_STATE_FILE: ${PROBE_MONITOR_STATE_FILE-/var/lib/probe/monitor.runtime.json}
       PROBE_ADMISSION_ENABLED: ${PROBE_ADMISSION_ENABLED:-true}
-      PROBE_ENGINE_CONCURRENCY: ${PROBE_ENGINE_CONCURRENCY:-1}
+      PROBE_ENGINE_CONCURRENCY: ${PROBE_ENGINE_CONCURRENCY:-4}
       PROBE_ENGINE_CPU_THREADS: ${PROBE_ENGINE_CPU_THREADS:-2}
       PROBE_ENGINE_MEMORY_BYTES: ${PROBE_ENGINE_MEMORY_BYTES:-536870912}
       PROBE_ENGINE_CPU_THRESHOLD: ${PROBE_ENGINE_CPU_THRESHOLD:-0.85}
       PROBE_ENGINE_MEMORY_THRESHOLD: ${PROBE_ENGINE_MEMORY_THRESHOLD:-0.85}
+      PROBE_BACKEND_CPU_THRESHOLD: ${PROBE_BACKEND_CPU_THRESHOLD:-0.85}
+      PROBE_BACKEND_MEMORY_THRESHOLD: ${PROBE_BACKEND_MEMORY_THRESHOLD:-0.85}
+      PROBE_SPILL_ENABLED: ${PROBE_SPILL_ENABLED:-true}
+      PROBE_SPILL_DIR: ${PROBE_SPILL_DIR:-}
+      PROBE_ENGINE_SPILL_LIMIT_BYTES: ${PROBE_ENGINE_SPILL_LIMIT_BYTES:-0}
       PROBE_QUEUE_CAPACITY: ${PROBE_QUEUE_CAPACITY:-64}
+      PROBE_ADMISSION_QUEUE_BACKEND: ${PROBE_ADMISSION_QUEUE_BACKEND:-memory}
+      PROBE_RABBITMQ_URL:
+      PROBE_RABBITMQ_TIMEOUT_MS: ${PROBE_RABBITMQ_TIMEOUT_MS:-5000}
       PROBE_SATURATION_POLICY: ${PROBE_SATURATION_POLICY:-queue}
       PROBE_QUEUE_DEADLINE_MS: ${PROBE_QUEUE_DEADLINE_MS:-30000}
       PROBE_POOL_POLICY: ${PROBE_POOL_POLICY:-round_robin}
+      PROBE_INLINE_ROWS: ${PROBE_INLINE_ROWS:-1000}
+      PROBE_INLINE_BYTES: ${PROBE_INLINE_BYTES:-1048576}
+      PROBE_CURSOR_TTL_SECONDS: ${PROBE_CURSOR_TTL_SECONDS:-60}
+      PROBE_CURSOR_CAPACITY: ${PROBE_CURSOR_CAPACITY:-128}
+      PROBE_EXECUTION_TIMEOUT_MS: ${PROBE_EXECUTION_TIMEOUT_MS:-120000}
+      PROBE_STREAM_IDLE_TIMEOUT_MS: ${PROBE_STREAM_IDLE_TIMEOUT_MS:-30000}
+      PROBE_DRAIN_TIMEOUT_MS: ${PROBE_DRAIN_TIMEOUT_MS:-15000}
       PROBE_CATALOG_CONFIG: /etc/probe/catalogs.json
+      PROBE_ENGINE_CONFIG: /etc/probe/engines.json
       PROBE_CATALOG_REGISTRY: /var/lib/probe/catalogs.runtime.json
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://collector:4317
-      OTEL_METRIC_EXPORT_INTERVAL: 5000
+      PROBE_CATALOG_MAX_CONCURRENT_REQUESTS: ${PROBE_CATALOG_MAX_CONCURRENT_REQUESTS:-8}
+      PROBE_CATALOG_TIMEOUT_MS: ${PROBE_CATALOG_TIMEOUT_MS:-30000}
+      PROBE_GRAFANA_ENABLED: ${PROBE_GRAFANA_ENABLED:-false}
+      PROBE_GRAFANA_URL: ${PROBE_GRAFANA_URL:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT:
+      OTEL_EXPORTER_OTLP_METRICS_ENDPOINT:
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT:
+      OTEL_EXPORTER_OTLP_HEADERS:
+      OTEL_EXPORTER_OTLP_TIMEOUT:
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-probe}
+      OTEL_RESOURCE_ATTRIBUTES:
+      OTEL_METRIC_EXPORT_INTERVAL:
       RUST_LOG: ${PROBE_LOG_FILTER:-warn,probe=info}
+      AWS_REGION:
+      AWS_DEFAULT_REGION:
+      AWS_ACCESS_KEY_ID:
+      AWS_SECRET_ACCESS_KEY:
+      AWS_SESSION_TOKEN:
     ports:
-      - "127.0.0.1:8080:8080"
-      - "127.0.0.1:50051:50051"
+      - "${PROBE_HOST_BIND:-127.0.0.1}:${PROBE_HTTP_PORT:-8080}:8080"
+      - "${PROBE_HOST_BIND:-127.0.0.1}:${PROBE_FLIGHT_PORT:-50051}:50051"
     volumes:
-      - ${PROBE_CATALOG_CONFIG_FILE:-../config/catalogs.json}:/etc/probe/catalogs.json:ro
+      - type: bind
+        source: ${PROBE_CATALOG_CONFIG_FILE:-../config/catalogs.json}
+        target: /etc/probe/catalogs.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${PROBE_ENGINE_CONFIG_FILE:-../config/engines.json}
+        target: /etc/probe/engines.json
+        read_only: true
+        bind:
+          create_host_path: false
       - probe-catalogs:/var/lib/probe
-    depends_on:
-      - collector
-    stop_signal: SIGINT
-
-  collector:
-    image: otel/opentelemetry-collector-contrib:0.167.0
-    command: ["--config=/etc/otelcol/config.yaml"]
-    volumes:
-      - ./otel-collector.yaml:/etc/otelcol/config.yaml:ro
-    ports:
-      - "127.0.0.1:4317:4317"
-      - "127.0.0.1:4318:4318"
-    depends_on:
-      - loki
-
-  prometheus:
-    image: prom/prometheus:v3.5.0
-    command:
-      - --config.file=/etc/prometheus/prometheus.yml
-      - --storage.tsdb.path=/prometheus
-    volumes:
-      - ./prometheus.yaml:/etc/prometheus/prometheus.yml:ro
-      - prometheus-data:/prometheus
-    ports:
-      - "127.0.0.1:9090:9090"
-    depends_on:
-      - collector
-
-  loki:
-    image: grafana/loki:3.7.11
-    command: ["-config.file=/etc/loki/config.yaml"]
-    volumes:
-      - ./loki.yaml:/etc/loki/config.yaml:ro
-      - loki-data:/loki
-    ports:
-      - "127.0.0.1:3100:3100"
-
-  grafana:
-    image: grafana/grafana:13.3.3
-    environment:
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
-      GF_AUTH_ANONYMOUS_ENABLED: "true"
-      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
-    volumes:
-      - grafana-data:/var/lib/grafana
-      - ./grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
-    ports:
-      - "127.0.0.1:3000:3000"
-    depends_on:
-      - prometheus
-      - loki
+    cpus: ${PROBE_CONTAINER_CPUS:-0}
+    mem_limit: ${PROBE_CONTAINER_MEMORY:-0}
+    stop_grace_period: ${PROBE_STOP_GRACE_PERIOD:-45s}
 
 volumes:
   probe-catalogs:
-  prometheus-data:
-  loki-data:
-  grafana-data:

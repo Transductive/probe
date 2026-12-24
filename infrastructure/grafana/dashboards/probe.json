@@ -15,6 +15,124 @@
   "timezone": "browser",
   "panels": [
     {
+      "gridPos": {
+        "w": 8,
+        "h": 8,
+        "y": 0,
+        "x": 0
+      },
+      "options": {
+        "legend": {
+          "placement": "bottom",
+          "displayMode": "list"
+        }
+      },
+      "type": "timeseries",
+      "title": "Backend Resource Pressure",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "probe-prometheus"
+      },
+      "fieldConfig": {
+        "overrides": [],
+        "defaults": {
+          "min": 0,
+          "unit": "percentunit"
+        }
+      },
+      "id": 14,
+      "targets": [
+        {
+          "expr": "max by (resource, probe_backend_uuid) (probe_backend_resource_utilization)",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "probe-prometheus"
+          },
+          "legendFormat": "{{probe_backend_uuid}} {{resource}}"
+        }
+      ]
+    },
+    {
+      "gridPos": {
+        "w": 8,
+        "h": 8,
+        "y": 0,
+        "x": 8
+      },
+      "options": {
+        "legend": {
+          "placement": "bottom",
+          "displayMode": "list"
+        }
+      },
+      "type": "timeseries",
+      "title": "Backend Memory Breakdown",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "probe-prometheus"
+      },
+      "fieldConfig": {
+        "overrides": [],
+        "defaults": {
+          "min": 0,
+          "unit": "bytes"
+        }
+      },
+      "id": 15,
+      "targets": [
+        {
+          "expr": "max by (kind, probe_backend_uuid) (probe_backend_memory_bytes)",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "probe-prometheus"
+          },
+          "legendFormat": "{{probe_backend_uuid}} {{kind}}"
+        }
+      ],
+      "description": "Overlapping memory views. Use process RSS or cgroup current for total resident usage."
+    },
+    {
+      "gridPos": {
+        "w": 8,
+        "h": 8,
+        "y": 0,
+        "x": 16
+      },
+      "options": {
+        "legend": {
+          "placement": "bottom",
+          "displayMode": "list"
+        }
+      },
+      "type": "timeseries",
+      "title": "Engine Spill Disk Bytes",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "probe-prometheus"
+      },
+      "fieldConfig": {
+        "overrides": [],
+        "defaults": {
+          "min": 0,
+          "unit": "bytes"
+        }
+      },
+      "id": 16,
+      "targets": [
+        {
+          "expr": "max by (probe_backend_uuid, engine_uuid, engine_id) (probe_engine_spill_bytes)",
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "probe-prometheus"
+          },
+          "legendFormat": "Engine {{engine_id}} · {{engine_uuid}}"
+        }
+      ]
+    },
+    {
       "id": 1,
       "title": "Active queries by engine",
       "type": "timeseries",
@@ -24,7 +142,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 0,
+        "y": 8,
         "w": 8,
         "h": 8
       },
@@ -42,8 +160,8 @@
       },
       "targets": [
         {
-          "expr": "sum by (engine_id) (probe_query_active)",
-          "legendFormat": "engine {{engine_id}}",
+          "expr": "sum by (probe_backend_uuid, engine_uuid, engine_id) (probe_query_active)",
+          "legendFormat": "Engine {{engine_id}} · {{engine_uuid}}",
           "refId": "A",
           "datasource": {
             "type": "prometheus",
@@ -62,7 +180,7 @@
       },
       "gridPos": {
         "x": 16,
-        "y": 0,
+        "y": 8,
         "w": 8,
         "h": 8
       },
@@ -100,7 +218,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 8,
+        "y": 16,
         "w": 12,
         "h": 8
       },
@@ -138,7 +256,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 8,
+        "y": 16,
         "w": 12,
         "h": 8
       },
@@ -176,7 +294,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 16,
+        "y": 24,
         "w": 12,
         "h": 8
       },
@@ -214,7 +332,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 16,
+        "y": 24,
         "w": 12,
         "h": 8
       },
@@ -252,7 +370,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 24,
+        "y": 32,
         "w": 12,
         "h": 8
       },
@@ -290,7 +408,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 24,
+        "y": 32,
         "w": 12,
         "h": 8
       },
@@ -328,7 +446,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 40,
+        "y": 48,
         "w": 24,
         "h": 12
       },
@@ -354,7 +472,7 @@
       "gridPos": {
         "x": 8,
         "w": 8,
-        "y": 0,
+        "y": 8,
         "h": 8
       },
       "title": "Engine saturation",
@@ -375,12 +493,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (engine_id) (probe_engine_saturation)",
+          "expr": "max by (probe_backend_uuid, engine_uuid, engine_id) (probe_engine_saturation)",
           "datasource": {
             "type": "prometheus",
             "uid": "probe-prometheus"
           },
-          "legendFormat": "engine {{engine_id}}"
+          "legendFormat": "Engine {{engine_id}} · {{engine_uuid}}"
         }
       ],
       "id": 10,
@@ -394,7 +512,7 @@
       "gridPos": {
         "w": 8,
         "h": 8,
-        "y": 32,
+        "y": 40,
         "x": 0
       },
       "options": {
@@ -419,13 +537,13 @@
       "id": 11,
       "targets": [
         {
-          "expr": "max by (engine_id) (probe_engine_cpu_utilization)",
+          "expr": "max by (probe_backend_uuid, engine_uuid, engine_id) (probe_engine_cpu_utilization)",
           "refId": "A",
           "datasource": {
             "type": "prometheus",
             "uid": "probe-prometheus"
           },
-          "legendFormat": "engine {{engine_id}}"
+          "legendFormat": "Engine {{engine_id}} · {{engine_uuid}}"
         }
       ]
     },
@@ -433,7 +551,7 @@
       "gridPos": {
         "w": 8,
         "h": 8,
-        "y": 32,
+        "y": 40,
         "x": 8
       },
       "options": {
@@ -458,13 +576,13 @@
       "id": 12,
       "targets": [
         {
-          "expr": "max by (engine_id) (probe_engine_memory_utilization)",
+          "expr": "max by (probe_backend_uuid, engine_uuid, engine_id) (probe_engine_memory_utilization)",
           "refId": "A",
           "datasource": {
             "type": "prometheus",
             "uid": "probe-prometheus"
           },
-          "legendFormat": "engine {{engine_id}}"
+          "legendFormat": "Engine {{engine_id}} · {{engine_uuid}}"
         }
       ]
     },
@@ -472,7 +590,7 @@
       "gridPos": {
         "w": 8,
         "h": 8,
-        "y": 32,
+        "y": 40,
         "x": 16
       },
       "options": {
@@ -497,13 +615,13 @@
       "id": 13,
       "targets": [
         {
-          "expr": "max by (engine_id) (probe_engine_memory_reserved_bytes)",
+          "expr": "max by (probe_backend_uuid, engine_uuid, engine_id) (probe_engine_memory_reserved_bytes)",
           "refId": "A",
           "datasource": {
             "type": "prometheus",
             "uid": "probe-prometheus"
           },
-          "legendFormat": "engine {{engine_id}}"
+          "legendFormat": "Engine {{engine_id}} · {{engine_uuid}}"
         }
       ]
     }

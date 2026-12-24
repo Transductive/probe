@@ -1,0 +1,89 @@
+name: probe-iceberg-smoke
+
+x-storage-env: &storage-env
+  AWS_REGION: us-west-2
+  AWS_ACCESS_KEY_ID: probe-smoke-root
+  AWS_SECRET_ACCESS_KEY: probe-smoke-storage-secret
+
+x-client: &client
+  image: probe-iceberg-smoke-client
+  build:
+    context: .
+    target: client
+  environment: *storage-env
+
+services:
+  rustfs:
+    image: rustfs/rustfs:1.0.0-alpha.81
+    environment:
+      RUSTFS_ACCESS_KEY: probe-smoke-root
+      RUSTFS_SECRET_KEY: probe-smoke-storage-secret
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "false"
+      RUSTFS_VOLUMES: /data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  polaris:
+    image: apache/polaris:1.5.0
+    environment:
+      <<: *storage-env
+      POLARIS_BOOTSTRAP_CREDENTIALS: POLARIS,root,probe-smoke-catalog-secret
+      polaris.realm-context.realms: POLARIS
+      quarkus.otel.sdk.disabled: "true"
+      JAVA_OPTS_APPEND: "-Xms128m -Xmx512m"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8182/q/health"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  bootstrap:
+    <<: *client
+    command: ["bootstrap"]
+    depends_on:
+      rustfs:
+        condition: service_healthy
+      polaris:
+        condition: service_healthy
+
+  seed:
+    image: probe-iceberg-smoke-seed
+    build:
+      context: .
+      target: seed
+    environment: *storage-env
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+
+  probe:
+    image: ${PROBE_SMOKE_IMAGE:-probe-iceberg-smoke-probe}
+    build:
+      context: ../..
+      dockerfile: infrastructure/Dockerfile
+    environment:
+      PROBE_HTTP_ADDR: 0.0.0.0:8080
+      PROBE_FLIGHT_ADDR: 0.0.0.0:50051
+      PROBE_POOL_SIZE: 2
+      PROBE_ENGINE_CPU_THREADS: 1
+      PROBE_INLINE_ROWS: 100
+      PROBE_CATALOG_CONFIG: /etc/probe/catalogs.json
+      OTEL_EXPORTER_OTLP_ENDPOINT:
+      OTEL_METRIC_EXPORT_INTERVAL: 1000
+      OTEL_RESOURCE_ATTRIBUTES:
+    volumes:
+      - ./catalogs.json:/etc/probe/catalogs.json:ro
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+
+  smoke:
+    <<: *client
+    command: ["verify"]
+    depends_on:
+      - probe

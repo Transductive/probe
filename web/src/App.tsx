@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useState } from "react";
+import { version } from "../package.json";
 import {
   Activity,
   ArrowDownToLine,
@@ -21,7 +22,12 @@ import {
   Workflow,
 } from "lucide-react";
 import type { QueryActivity } from "./types";
-import QueryFlow, { activeStatuses, transports } from "./QueryFlow";
+import { requestJson } from "./catalogApi";
+import QueryFlow, {
+  activeStatuses,
+  formatEnumLabel,
+  transports,
+} from "./QueryFlow";
 import QueryInspector from "./QueryInspector";
 import { useTelemetry } from "./useTelemetry";
 
@@ -34,8 +40,6 @@ const compact = new Intl.NumberFormat("en-US", {
   notation: "compact",
   maximumFractionDigits: 1,
 });
-const title = (value: string) =>
-  value.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
 function useRoute() {
   const [path, setPath] = useState(() => location.hash.slice(1) || "/");
   useEffect(() => {
@@ -71,10 +75,10 @@ function NavLink({
   );
 }
 
-function Sidebar({ path }: { path: string }) {
+function Sidebar({ path, grafanaUrl }: { path: string; grafanaUrl?: string }) {
   return (
     <aside className="sidebar">
-      <a className="brand" href="#/" aria-label="Probe query console">
+      <a className="brand" href="#/" aria-label="Probe Query Console">
         <div className="brand-mark">
           <span />
           <span />
@@ -85,18 +89,18 @@ function Sidebar({ path }: { path: string }) {
           <small>TRANSDUCTIVE</small>
         </div>
       </a>
-      <nav aria-label="Main navigation">
+      <nav aria-label="Main Navigation">
         <div className="nav-label">Workspace</div>
         <NavLink to="/" path={path} icon={Workflow}>
-          Query console
+          Query Console
         </NavLink>
         <NavLink to="/sql" path={path} icon={Code2}>
-          SQL workspace
+          SQL Workspace
         </NavLink>
         <NavLink to="/catalogs" path={path} icon={Database}>
-          Catalog explorer
+          Catalog Explorer
         </NavLink>
-        <div className="nav-label docs-label">API reference</div>
+        <div className="nav-label docs-label">API Reference</div>
         <NavLink to="/docs" path={path} icon={BookOpen}>
           Documentation
         </NavLink>
@@ -109,22 +113,26 @@ function Sidebar({ path }: { path: string }) {
         <NavLink to="/docs/flight" path={path} icon={ArrowLeftRight}>
           Arrow Flight
         </NavLink>
-        <div className="nav-label docs-label">Observability</div>
-        <a
-          className="nav-link"
-          href="http://localhost:3000/d/probe-query-engine/probe-query-engine"
-          target="_blank"
-          rel="noreferrer"
-        >
-          <ChartNoAxesCombined size={17} />
-          <span>Grafana</span>
-          <ExternalLink size={13} className="external" />
-        </a>
+        {grafanaUrl && (
+          <>
+            <div className="nav-label docs-label">Observability</div>
+            <a
+              className="nav-link"
+              href={grafanaUrl}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <ChartNoAxesCombined size={17} />
+              <span>Grafana</span>
+              <ExternalLink size={13} className="external" />
+            </a>
+          </>
+        )}
       </nav>
       <div className="sidebar-bottom">
         <span className="status-dot" />{" "}
         <div>
-          Local environment<small>Probe query service</small>
+          Local Environment<small>Probe Query Service</small>
         </div>
       </div>
     </aside>
@@ -160,7 +168,7 @@ function QueryRow({
           type="button"
           className="query-id mono tree-query-link"
           onClick={() => onInspect(query.id)}
-          aria-label={`Inspect query ${query.id}`}
+          aria-label={`Inspect Query ${query.id}`}
         >
           {query.id.slice(0, 8)}
         </button>
@@ -184,7 +192,7 @@ function QueryRow({
       <td>
         <span className={`tag ${tone}`}>
           <i />
-          {title(query.status)}
+          {formatEnumLabel(query.status)}
         </span>
       </td>
       <td>
@@ -259,7 +267,7 @@ function Dashboard({
     return (
       <div className="page">
         <div className="page-heading">
-          <h1>Query console</h1>
+          <h1>Query Console</h1>
         </div>
         <div className="empty-state">
           {error ? `Unable to reach Probe: ${error}` : "Connecting to Probe…"}
@@ -279,9 +287,9 @@ function Dashboard({
       <div className="page-heading">
         <div>
           <div className="eyebrow">
-            <Network size={14} /> Runtime overview
+            <Network size={14} /> Runtime Overview
           </div>
-          <h1>Query console</h1>
+          <h1>Query Console</h1>
           <p>
             Follow SQL from admission to engine execution and streamed results.
           </p>
@@ -292,7 +300,7 @@ function Dashboard({
           onClick={runSample}
         >
           <Play size={16} />
-          {running ? "Running…" : "Run sample query"}
+          {running ? "Running…" : "Run Sample Query"}
         </button>
       </div>
       {sampleMessage && (
@@ -306,17 +314,17 @@ function Dashboard({
           snapshot ({error})
         </div>
       )}
-      <section className="stats" aria-label="Query totals">
+      <section className="stats" aria-label="Query Totals">
         <div className="stat">
           <div>
             <ArrowDownToLine size={16} /> Received
           </div>
           <strong>{format.format(traffic.submitted)}</strong>
-          <small>Since service start</small>
+          <small>Since Service Start</small>
         </div>
         <div className="stat">
           <div>
-            <Layers3 size={16} /> Queue depth
+            <Layers3 size={16} /> Queue Depth
           </div>
           <strong>
             {admission.queued}
@@ -324,8 +332,8 @@ function Dashboard({
           </strong>
           <small>
             {admission.enabled
-              ? title(admission.saturation_policy)
-              : "Admission off"}
+              ? formatEnumLabel(admission.saturation_policy)
+              : "Admission Off"}
           </small>
         </div>
         <div className="stat">
@@ -336,7 +344,10 @@ function Dashboard({
             {active}
             <span> / {engines.length * admission.concurrency_per_engine}</span>
           </strong>
-          <small>{admission.saturated_engines} engines saturated</small>
+          <small>
+            {admission.saturated_engines} saturated
+            {!!admission.sampling_engines && ` · ${admission.sampling_engines} sampling CPU`}
+          </small>
         </div>
         <div className="stat">
           <div>
@@ -352,7 +363,7 @@ function Dashboard({
         </div>
         <div className="stat">
           <div>
-            <Database size={16} /> Rows produced
+            <Database size={16} /> Rows Produced
           </div>
           <strong>{compact.format(traffic.rows)}</strong>
           <small>{format.format(traffic.batches)} record batches</small>
@@ -369,7 +380,7 @@ function Dashboard({
         <div className="section-toolbar">
           <div>
             <h2>
-              <Activity size={19} /> Query activity
+              <Activity size={19} /> Query Activity
             </h2>
             <p className="muted small">
               Recent query lifecycle · last {traffic.recent.length} requests
@@ -380,9 +391,9 @@ function Dashboard({
             <select
               value={transport}
               onChange={(e) => setTransport(e.target.value)}
-              aria-label="Filter query transport"
+              aria-label="Filter Query Transport"
             >
-              <option value="all">All transports</option>
+              <option value="all">All Transports</option>
               {transports.map((t) => (
                 <option key={t.id} value={t.id}>
                   {t.title}
@@ -418,7 +429,7 @@ function Dashboard({
           {recent.length === 0 && (
             <div className="empty-state">
               <Activity size={27} />
-              <b>No recent queries</b>
+              <b>No Recent Queries</b>
               <span>
                 Submit a query through any API, or run a sample to see it flow
                 through Probe.
@@ -449,9 +460,9 @@ function Docs() {
       <div className="page-heading">
         <div>
           <div className="eyebrow">
-            <BookOpen size={14} /> API reference
+            <BookOpen size={14} /> API Reference
           </div>
-          <h1>Developer documentation</h1>
+          <h1>Developer Documentation</h1>
           <p>Three interfaces share the same read-only query engine.</p>
         </div>
       </div>
@@ -488,7 +499,7 @@ function Docs() {
             <span className="mono small accent">{doc.meta}</span>
             <p>{doc.description}</p>
             <span className="doc-open">
-              Open reference <ArrowRight size={16} />
+              Open Reference <ArrowRight size={16} />
             </span>
           </a>
         ))}
@@ -503,7 +514,7 @@ function FlightDocs() {
       <div className="page-heading">
         <div>
           <a className="back-link" href="#/docs">
-            API reference
+            API Reference
           </a>
           <h1>Arrow Flight</h1>
           <p>Native Arrow record batches over gRPC · port 50051.</p>
@@ -513,7 +524,7 @@ function FlightDocs() {
         </a>
       </div>
       <section className="flight-guide">
-        <h2>Query workflow</h2>
+        <h2>Query Workflow</h2>
         <ol>
           <li>
             <b>GetFlightInfo</b> — send a command descriptor containing UTF-8
@@ -536,20 +547,20 @@ function FlightDocs() {
           <code>RESOURCE_EXHAUSTED</code>; a claimed or expired ticket returns{" "}
           <code>NOT_FOUND</code>.
         </p>
-        <h3>PyArrow example</h3>
+        <h3>PyArrow Example</h3>
         <pre>{`import json\nimport pyarrow.flight as flight\n\nclient = flight.connect("grpc://localhost:50051")\ncommand = json.dumps({"catalog": "local", "database": "public", "sql": "SELECT 42 AS n"}).encode()\ninfo = client.get_flight_info(flight.FlightDescriptor.for_command(command))\nfor chunk in client.do_get(info.endpoints[0].ticket):\n    print(chunk.data)`}</pre>
-        <h3>Rust example</h3>
+        <h3>Rust Example</h3>
         <pre>{`use arrow_flight::{FlightClient, FlightDescriptor};\nuse futures::TryStreamExt;\nuse tonic::transport::Channel;\n\nlet channel = Channel::from_static("http://localhost:50051").connect().await?;\nlet mut client = FlightClient::new(channel);\nlet command = serde_json::json!({\n    "catalog": "local", "database": "public", "sql": "SELECT 42 AS n"\n});\nlet info = client.get_flight_info(FlightDescriptor::new_cmd(command.to_string())).await?;\nlet mut batches = client.do_get(info.endpoint[0].ticket.clone().unwrap()).await?;\nwhile let Some(batch) = batches.try_next().await? {\n    println!("{} rows", batch.num_rows());\n}`}</pre>
       </section>
       <section className="reference-panel">
-        <h2>Flight protocol reference</h2>
+        <h2>Flight Protocol Reference</h2>
         <p className="small muted">
           Generated from Apache Arrow Rust 58.4.2's Flight.proto using
           protoc-gen-doc. The generic contract includes optional operations that
           Probe does not implement.
         </p>
         <iframe
-          title="Arrow Flight Protobuf reference"
+          title="Arrow Flight Protobuf Reference"
           src="/docs/flight/reference.html"
         />
       </section>
@@ -559,6 +570,16 @@ function FlightDocs() {
 
 export default function App() {
   const route = useRoute();
+  const [grafanaUrl, setGrafanaUrl] = useState<string>();
+  useEffect(() => {
+    const controller = new AbortController();
+    requestJson<{ grafana_url: string | null }>("/v1/admin/config", {
+      signal: controller.signal,
+    })
+      .then(({ grafana_url }) => setGrafanaUrl(grafana_url ?? undefined))
+      .catch(() => setGrafanaUrl(undefined));
+    return () => controller.abort();
+  }, []);
   const [path, search] = route.split("?", 2);
   const doc = path.startsWith("/docs");
   const catalogExplorer = path === "/catalogs";
@@ -566,17 +587,17 @@ export default function App() {
   const telemetry = useTelemetry(!doc && !catalogExplorer && !sqlWorkspace);
   return (
     <div className="app-shell">
-      <Sidebar path={path} />
+      <Sidebar path={path} grafanaUrl={grafanaUrl} />
       <div className="main-area">
         <header className="topbar">
           <span>
             <Workflow size={16} /> Probe <span className="slash">/</span>{" "}
             {doc
-              ? "API reference"
+              ? "API Reference"
               : catalogExplorer
-                ? "Catalog explorer"
+                ? "Catalog Explorer"
                 : sqlWorkspace
-                  ? "SQL workspace"
+                  ? "SQL Workspace"
                   : "Runtime"}
           </span>
           <div className="header-status">
@@ -587,7 +608,7 @@ export default function App() {
                 ? "Operational"
                 : "Connecting"}
             <span className="header-divider" />{" "}
-            <span className="mono small">v0.1.0</span>
+            <span className="mono small">v{version}</span>
           </div>
         </header>
         <main>

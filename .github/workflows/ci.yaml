@@ -1,0 +1,59 @@
+name: Probe CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-tests:
+    name: Rust Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check Release Version
+        run: |
+          python3 - <<'PY'
+          import json
+          import tomllib
+          with open('Cargo.toml', 'rb') as file:
+              version = tomllib.load(file)['package']['version']
+          with open('web/package.json') as file:
+              assert json.load(file)['version'] == version, 'Console version differs from Cargo'
+          with open('web/public/docs/openapi.json') as file:
+              assert json.load(file)['info']['version'] == version, 'OpenAPI version differs from Cargo'
+          PY
+      - name: Format and Test Rust Configurations
+        run: docker build --progress plain --target test -f infrastructure/Dockerfile .
+
+  integration:
+    name: Release Build and Integration Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PROBE_SMOKE_IMAGE: probe-ci:local
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Build Release Executable and React Console
+        run: docker build --progress plain -f infrastructure/Dockerfile -t "$PROBE_SMOKE_IMAGE" .
+      - name: RabbitMQ Admission Regression
+        run: node infrastructure/smoke/rabbitmq.mjs "$PROBE_SMOKE_IMAGE"
+      - name: Build Iceberg Fixture
+        run: docker compose -f infrastructure/smoke/compose.yaml build bootstrap seed
+      - name: Start Polaris, RustFS and Probe
+        run: docker compose -f infrastructure/smoke/compose.yaml up -d --no-build probe
+      - name: Verify Iceberg Reads Across All Transports
+        run: docker compose -f infrastructure/smoke/compose.yaml run --rm --no-deps smoke
+      - name: Fixture Logs on Failure
+        if: failure()
+        run: docker compose -f infrastructure/smoke/compose.yaml logs --tail 100
+      - name: Stop Disposable Iceberg Fixture
+        if: always()
+        run: docker compose -f infrastructure/smoke/compose.yaml down --volumes

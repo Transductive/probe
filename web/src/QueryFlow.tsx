@@ -9,7 +9,10 @@ import {
   Database,
   GitBranch,
   Globe,
+  HardDrive,
+  Info,
   Layers3,
+  MemoryStick,
   Server,
 } from "lucide-react";
 import type { CSSProperties } from "react";
@@ -55,28 +58,42 @@ const compact = new Intl.NumberFormat("en-US", {
   notation: "compact",
   maximumFractionDigits: 1,
 });
-const title = (value: string) =>
-  value.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
+export const formatEnumLabel = (value: string) =>
+  value
+    .split("_")
+    .map((word, index) =>
+      index > 0 && word === "with" ? word : word.charAt(0).toUpperCase() + word.slice(1),
+    )
+    .join(" ");
 const percent = (value: number | null) =>
   value === null
     ? "—"
     : `${(value * 100).toFixed(value < 0.01 && value > 0 ? 1 : 0)}%`;
-const mib = (value: number) =>
-  `${(value / 1048576).toFixed(value < 1048576 ? 1 : 0)} MiB`;
+const resourceBytes = (value: number | null | undefined) => {
+  if (value == null) return "—";
+  if (value === 0) return "0 B";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+  const unit = Math.min(units.length - 1, Math.max(0, Math.floor(Math.log(value) / Math.log(1024))));
+  const amount = value / 1024 ** unit;
+  return `${amount.toFixed(unit > 0 && amount < 10 ? 1 : 0)} ${units[unit]}`;
+};
+const resourceLimit = (value: number) => value >= 2 ** 64 ? "Unlimited" : resourceBytes(value);
 export const engineName = (id: number) =>
   `Engine ${String(id + 1).padStart(2, "0")}`;
+const belongsToEngine = (activity: QueryActivity, engine: Engine) =>
+  activity.engine_uuid ? activity.engine_uuid === engine.uuid : activity.engine_id === engine.id;
 export const transportName = (id: string) =>
   transports.find((transport) => transport.id === id)?.title ?? id;
 const PULSE_MS = 3800;
 
 export function eventLabel(event: ObservedFlowEvent) {
   if (event.kind === "batch")
-    return `${format.format(event.batches)} batch${event.batches === 1 ? "" : "es"} produced`;
+    return `${format.format(event.batches)} Batch${event.batches === 1 ? "" : "es"} Produced`;
   if (event.kind === "delivery")
-    return `${transportName(event.channel)} output`;
+    return `${transportName(event.channel)} Output`;
   if (event.query.status === "planning") return "Assigned";
-  if (event.query.status === "awaiting_cursor") return "Cursor pending";
-  return title(event.query.status);
+  if (event.query.status === "awaiting_cursor") return "Cursor Pending";
+  return formatEnumLabel(event.query.status);
 }
 
 function distinctQueries(
@@ -110,8 +127,8 @@ function QueryTile({
       className={`tree-query-tile ${className}`}
       style={style}
       data-query-id={query.id}
-      title={`Inspect ${query.id} · ${title(query.status)}`}
-      aria-label={`Inspect query ${query.id}`}
+      title={`Inspect ${query.id} · ${formatEnumLabel(query.status)}`}
+      aria-label={`Inspect Query ${query.id}`}
       onClick={() => onInspect(query.id)}
       onContextMenu={(event) => {
         event.preventDefault();
@@ -171,6 +188,52 @@ function Utilization({
   );
 }
 
+function ResourceReading({ label, value, title }: { label: string; value: string; title?: string }) {
+  return (
+    <div className="resource-reading" title={title}>
+      <dt>{label}</dt>
+      <dd>{value}</dd>
+    </div>
+  );
+}
+
+function EngineStorage({ engine }: { engine: Engine }) {
+  const storage = engine.storage;
+  return (
+    <section className="engine-storage" aria-label={`${engineName(engine.id)} Memory and Disk`}>
+      <div className="resource-section-title"><MemoryStick size={13} /> Engine Memory &amp; Caches</div>
+      <dl className="engine-resource-readings">
+        <ResourceReading label="Result Buffers" value={resourceBytes(engine.buffered_result_bytes)} />
+        {storage && ([
+          ["File Metadata", storage.metadata_cache],
+          ["Statistics", storage.statistics_cache],
+          ["File Listings", storage.file_list_cache],
+        ] as const).map(([label, cache]) => (
+          <ResourceReading key={label} label={label}
+            value={cache.limit_bytes ? `${resourceBytes(cache.bytes)} / ${resourceLimit(cache.limit_bytes)}` : resourceBytes(cache.bytes)}
+            title={`${format.format(cache.entries)} cached entries; ${cache.limit_bytes ? `${resourceLimit(cache.limit_bytes)} limit` : "No advertised cache limit"}`} />
+        ))}
+      </dl>
+      <div className="engine-spill">
+        <div className="resource-section-title"><HardDrive size={13} /> DataFusion Spill Disk</div>
+        {storage ? (
+          <>
+            <dl className="engine-resource-readings">
+              <ResourceReading label="Used / Limit" value={storage.spilling_enabled ? `${resourceBytes(storage.spill_bytes)} / ${resourceLimit(storage.spill_limit_bytes)}` : "Disabled"} />
+              <ResourceReading label="Active Spill Files" value={format.format(storage.spill_files)} />
+            </dl>
+            {storage.spilling_enabled && storage.spill_limit_bytes > 0 && storage.spill_limit_bytes < 2 ** 64 && (
+              <div className="resource-meter" role="meter" aria-label="Spill Disk Used" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100, storage.spill_bytes / storage.spill_limit_bytes * 100)}>
+                <i style={{ width: `${Math.min(100, storage.spill_bytes / storage.spill_limit_bytes * 100)}%` }} />
+              </div>
+            )}
+          </>
+        ) : <span className="resource-unavailable">Storage Telemetry Unavailable</span>}
+      </div>
+    </section>
+  );
+}
+
 function EngineCard({
   engine,
   snapshot,
@@ -185,16 +248,19 @@ function EngineCard({
   onInspect: (id: string) => void;
 }) {
   const live = engine.active_queries > 0;
+  const sampling = snapshot.admission.enabled && engine.awaiting_cpu_sample;
+  const backendBlocked = snapshot.admission.enabled && snapshot.resources?.saturated;
   const activeQueries = (
     snapshot.traffic.active ?? snapshot.traffic.recent
   ).filter(
     (query) =>
-      query.engine_id === engine.id && activeStatuses.includes(query.status),
+      belongsToEngine(query, engine) && activeStatuses.includes(query.status),
   );
   return (
     <article
       className={`engine-card tree-engine ${live ? "engine-active" : ""} ${engine.saturated ? "engine-saturated" : ""} ${pulse ? "tree-pulse" : ""}`}
       data-engine-id={engine.id}
+      data-engine-uuid={engine.uuid}
       data-flow-active={!!pulse}
     >
       <div className="engine-top">
@@ -203,15 +269,15 @@ function EngineCard({
         </div>
         <div>
           <h3>{engineName(engine.id)}</h3>
-          <span className="mono small muted">
-            DataFusion · {engine.cpu_threads} workers
+          <span className="mono small muted" title={engine.uuid}>
+            DataFusion · {engine.cpu_threads} workers · {engine.uuid?.slice(0, 8)}
           </span>
         </div>
         <span
-          className={`tag ${engine.saturated ? "amber" : live ? "teal" : ""}`}
+          className={`tag ${engine.saturated || sampling || backendBlocked ? "amber" : live ? "teal" : ""}`}
         >
           <i />
-          {engine.saturated ? "Saturated" : live ? "Active" : "Ready"}
+          {backendBlocked ? "Pool Blocked" : engine.saturated ? "Saturated" : sampling ? "Sampling CPU" : live ? "Active" : "Ready"}
         </span>
       </div>
       <div className="engine-meters">
@@ -221,16 +287,16 @@ function EngineCard({
           threshold={snapshot.admission.cpu_threshold}
         />
         <Utilization
-          label="Memory"
+          label="Reserved"
           value={engine.memory_utilization}
           threshold={snapshot.admission.memory_threshold}
-          details={`${mib(engine.memory_reserved_bytes)} / ${mib(engine.memory_limit_bytes)}`}
+          details={`${resourceBytes(engine.memory_reserved_bytes)} / ${resourceBytes(engine.memory_limit_bytes)}`}
         />
       </div>
       <div className="engine-footer">
         <span>
           <b>{engine.active_queries}</b> /{" "}
-          {snapshot.admission.concurrency_per_engine} active
+          {snapshot.admission.concurrency_per_engine} query limit
         </span>
         <span>
           <b>{format.format(engine.total_queries)}</b> admitted
@@ -238,7 +304,9 @@ function EngineCard({
       </div>
       {engine.saturation_reasons.length > 0 && (
         <div className="saturation-note">
-          Pressure: {engine.saturation_reasons.join(", ")}
+          Pressure: {engine.saturation_reasons.map(
+            (reason) => reason === "cpu" ? "CPU" : reason === "concurrency" ? "Query Limit" : formatEnumLabel(reason),
+          ).join(", ")}
         </div>
       )}
       <div className={`tree-engine-event ${pulse ? "accent" : "muted"}`}>
@@ -254,10 +322,61 @@ function EngineCard({
             <span>{eventLabel(latest)}</span>
           </>
         ) : (
-          <span>Awaiting activity</span>
+          <span>Awaiting Activity</span>
         )}
       </div>
     </article>
+  );
+}
+
+function PoolResources({ snapshot }: { snapshot: AdminSnapshot }) {
+  const resources = snapshot.resources;
+  if (!resources) return <div className="pool-resource-unavailable">Shared Pool Telemetry Unavailable</div>;
+  const { cpu, memory, process, cgroup, storage } = resources;
+  const memoryViews = [
+    ["Rust Heap Live", process.rust_heap_live_bytes],
+    ["Process RSS", process.rss_bytes],
+    ["Anonymous RSS", process.anonymous_rss_bytes],
+    ["File-Mapped RSS", process.file_rss_bytes],
+    ["Shared RSS", process.shared_rss_bytes],
+    ["Container Memory", cgroup?.current_bytes],
+    ["OS File Cache", cgroup?.file_cache_bytes],
+    ["Process Swap", process.swap_bytes],
+  ] as const;
+  const cacheBytes = storage.metadata_cache.bytes + storage.statistics_cache.bytes + storage.file_list_cache.bytes;
+  const cacheLimit = storage.metadata_cache.limit_bytes + storage.statistics_cache.limit_bytes + storage.file_list_cache.limit_bytes;
+  return (
+    <section className="pool-resources" aria-label="Shared Pool Resources">
+      <div className="pool-resource-pane">
+        <div className="resource-section-title"><Cpu size={14} /> Backend Capacity</div>
+        <div className="pool-resource-meters">
+          <Utilization label="Aggregate CPU" value={cpu?.utilization ?? null} threshold={resources.cpu_threshold}
+            details={cpu ? `${cpu.used_cores.toFixed(2)} / ${cpu.limit_cores.toFixed(2)} cores · ${formatEnumLabel(cpu.scope)}` : "Awaiting Sample"} />
+          <Utilization label="Memory Pressure" value={memory?.utilization ?? null} threshold={resources.memory_threshold}
+            details={memory ? `${resourceBytes(memory.pressure_bytes)} / ${resourceBytes(memory.limit_bytes)} · ${formatEnumLabel(memory.scope)}` : "Unavailable"} />
+        </div>
+        <span className={`tag ${snapshot.admission.enabled && resources.saturated ? "amber" : "teal"}`}>
+          {!snapshot.admission.enabled ? "Bypassed" : resources.saturated ? "Admission Blocked" : "Headroom Available"}
+        </span>
+      </div>
+      <div className="pool-resource-pane pool-memory-pane">
+        <div className="resource-section-title"><MemoryStick size={14} /> Shared Process &amp; OS Memory <Info size={12} className="resource-info" aria-label="Memory views overlap. The Rust heap, mapped pages, caches and reservations have different accounting and should not be added together." /></div>
+        <dl className="pool-memory-details">
+          {memoryViews.map(([label, value]) => <ResourceReading key={label} label={label} value={resourceBytes(value)} />)}
+        </dl>
+        <div className="resource-note" title="Rust heap reports live allocator requests. RSS, mapped pages and the OS file cache are measured using different accounting; exact off-heap bytes are unavailable.">Shared Heap &amp; Off-Heap Views · Overlapping Measurements</div>
+      </div>
+      <div className="pool-resource-pane">
+        <div className="resource-section-title"><HardDrive size={14} /> DataFusion Pool Totals</div>
+        <dl className="engine-resource-readings pool-total-readings">
+          <ResourceReading label="Reserved Memory" value={`${resourceBytes(resources.datafusion_reserved_bytes)} / ${resourceLimit(resources.datafusion_memory_limit_bytes)}`} />
+          <ResourceReading label="Result Buffers" value={resourceBytes(resources.buffered_result_bytes)} />
+          <ResourceReading label="Memory Caches" value={`${resourceBytes(cacheBytes)} / ${resourceLimit(cacheLimit)}`} />
+          <ResourceReading label="Spill / Engine Limits" value={storage.spilling_enabled ? `${resourceBytes(storage.spill_bytes)} / ${resourceLimit(storage.spill_limit_bytes)}` : "Disabled"} title="Sum of configured per-engine spill limits; underlying filesystem capacity may be shared." />
+          <ResourceReading label="Active Spill Files" value={format.format(storage.spill_files)} />
+        </dl>
+      </div>
+    </section>
   );
 }
 
@@ -351,7 +470,7 @@ function EventTrail({
     <div className="tree-event-trail">
       <div className="tree-event-title">
         <Activity size={16} />
-        <h3>Live events</h3>
+        <h3>Live Events</h3>
       </div>
       {events.length ? (
         <ol className="tree-event-list">
@@ -426,22 +545,22 @@ export default function QueryFlow({
   );
   const deliveryEvent = recent.find((event) => event.kind === "delivery");
   const routeBranches = engines.map((engine) => ({
-    key: String(engine.id),
+    key: engine.uuid ?? String(engine.id),
     pulses: distinctQueries(
       recent,
       (event) =>
         event.kind === "state" &&
         event.query.status === "planning" &&
-        event.query.engine_id === engine.id,
+        belongsToEngine(event.query, engine),
     ),
     active: connected && engine.active_queries > 0,
   }));
   const egressBranches = engines.map((engine) => ({
-    key: String(engine.id),
+    key: engine.uuid ?? String(engine.id),
     pulses: distinctQueries(
       recent,
       (event) =>
-        event.kind === "delivery" && event.query.engine_id === engine.id,
+        event.kind === "delivery" && belongsToEngine(event.query, engine),
     ),
   }));
   const outputBranches = transports.map((transport) => ({
@@ -466,10 +585,10 @@ export default function QueryFlow({
       <div className="section-toolbar">
         <div>
           <h2>
-            <GitBranch size={19} /> Query flow
+            <GitBranch size={19} /> Query Flow
           </h2>
           <div className="muted small">
-            Ingress → admission → execution → result delivery
+            Ingress → Admission → Execution → Result Delivery
           </div>
         </div>
         <span className="live-label">
@@ -481,7 +600,7 @@ export default function QueryFlow({
       <div className="flow-canvas tree-canvas">
         <div
           className="flow-tree"
-          style={{ minWidth: Math.max(720, engines.length * 218) }}
+          style={{ minWidth: Math.max(760, engines.length * 260 + 24) }}
         >
           <article
             className={`tree-node tree-root ${ingress ? "tree-pulse" : ""}`}
@@ -491,7 +610,7 @@ export default function QueryFlow({
               <div className="tree-heading-label">
                 <ArrowDownToLine size={17} />
                 <h3>Ingress</h3>
-                <span className="tree-subtitle">API requests</span>
+                <span className="tree-subtitle">API Requests</span>
               </div>
               <div className="tree-heading-total">
                 <strong>{format.format(traffic.submitted)}</strong>
@@ -590,12 +709,15 @@ export default function QueryFlow({
                 </div>
               </div>
               <div>
-                <small>Saturation policy</small>
-                <b>{title(admission.saturation_policy)}</b>
+                <small>Saturation Policy</small>
+                <b>
+                  {formatEnumLabel(admission.saturation_policy)}
+                  {admission.enabled && admission.queue_backend === "rabbitmq" && " · RabbitMQ"}
+                </b>
               </div>
               <div>
                 <small>Routing</small>
-                <b>{title(snapshot.policy)}</b>
+                <b>{formatEnumLabel(snapshot.policy)}</b>
               </div>
               <div>
                 <small>Rejected</small>
@@ -614,46 +736,41 @@ export default function QueryFlow({
               </div>
             )}
           </article>
-          <div className="tree-execution-label">
-            <Server size={15} />
-            <b>Local node 01</b>
-            <span>
-              {snapshot.node_count} node · {engines.length} engines
-            </span>
-            <span className="tag">Standalone</span>
-          </div>
-          <Branches
-            label="route"
-            branches={routeBranches}
-            onInspect={onInspect}
-          />
-          <div
-            className="tree-engine-grid"
-            style={{
-              gridTemplateColumns: `repeat(${engines.length}, minmax(0, 1fr))`,
-            }}
-          >
-            {engines.map((engine) => (
-              <EngineCard
-                key={engine.id}
-                engine={engine}
-                snapshot={snapshot}
-                pulse={recent.find(
-                  (event) => event.query.engine_id === engine.id,
-                )}
-                latest={events.find(
-                  (event) => event.query.engine_id === engine.id,
-                )}
-                onInspect={onInspect}
-              />
-            ))}
-          </div>
-          <Branches
-            label="deliver"
-            branches={egressBranches}
-            reverse
-            onInspect={onInspect}
-          />
+          <div className="tree-pool-link" aria-hidden="true" />
+          <section className="tree-engine-pool" aria-label="DataFusion Engine Pool Resource Boundary">
+            <div className="tree-execution-label">
+              <div className="tree-heading-label">
+                <Server size={16} />
+                <h3>DataFusion Engine Pool</h3>
+              </div>
+              <div className="tree-pool-location">
+                <b>Local Node 01</b>
+                <span>{snapshot.node_count} Node · {engines.length} Engines</span>
+                <span className="tag">Standalone</span>
+              </div>
+            </div>
+            <PoolResources snapshot={snapshot} />
+            <Branches label="route" branches={routeBranches} onInspect={onInspect} />
+            <div
+              className="tree-engine-grid"
+              style={{ gridTemplateColumns: `repeat(${engines.length}, minmax(0, 1fr))` }}
+            >
+              {engines.map((engine) => (
+                <section className="tree-engine-envelope" key={engine.uuid ?? engine.id} aria-label={`${engineName(engine.id)} Resource Boundary`}>
+                  <EngineCard
+                    engine={engine}
+                    snapshot={snapshot}
+                    pulse={recent.find((event) => belongsToEngine(event.query, engine))}
+                    latest={events.find((event) => belongsToEngine(event.query, engine))}
+                    onInspect={onInspect}
+                  />
+                  <EngineStorage engine={engine} />
+                </section>
+              ))}
+            </div>
+            <Branches label="deliver" branches={egressBranches} reverse onInspect={onInspect} />
+          </section>
+          <div className="tree-pool-link" aria-hidden="true" />
           <article
             className={`tree-node tree-root tree-results ${deliveryEvent ? "tree-pulse" : ""}`}
             data-flow-stage="egress"
@@ -664,21 +781,21 @@ export default function QueryFlow({
             </div>
             <div>
               <strong>{compact.format(deliveredRows)}</strong>
-              <small>rows emitted</small>
+              <small>Rows Emitted</small>
             </div>
             <div>
               <strong>{format.format(deliveredBatches)}</strong>
-              <small>batches emitted</small>
+              <small>Batches Emitted</small>
             </div>
             <div>
               <strong>{format.format(traffic.completed)}</strong>
-              <small>completed</small>
+              <small>Completed</small>
             </div>
             <div>
               <strong className={snapshot.pending_cursors ? "amber-text" : ""}>
                 {snapshot.pending_cursors}
               </strong>
-              <small>cursors pending</small>
+              <small>Pending Cursors</small>
             </div>
           </article>
           <Branches
@@ -725,13 +842,13 @@ export default function QueryFlow({
       <EventTrail events={events} onInspect={onInspect} />
       <div className="flow-footer">
         <span>
-          <CircleDot size={13} /> Engine pressure:{" "}
+          <CircleDot size={13} /> Engine Pressure:{" "}
           <b>{percent(admission.cpu_threshold)}</b> CPU ·{" "}
           <b>{percent(admission.memory_threshold)}</b> memory ·{" "}
-          {admission.concurrency_per_engine} active/engine
+          {admission.concurrency_per_engine} query limit/engine
         </span>
         <span>
-          <i className="mini-line" /> Observed query path
+          <i className="mini-line" /> Observed Query Path
         </span>
       </div>
     </section>

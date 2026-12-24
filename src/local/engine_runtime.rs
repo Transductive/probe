@@ -115,6 +115,7 @@ pub struct CpuSnapshot {
     pub seconds: f64,
     pub utilization: Option<f64>,
     pub sampled_threads: usize,
+    pub sampled_at: Instant,
 }
 
 struct CpuTracker {
@@ -181,6 +182,7 @@ impl CpuTracker {
             seconds: state.last_nanos as f64 / 1e9,
             utilization: state.utilization,
             sampled_threads: state.threads.len(),
+            sampled_at: state.last_sample,
         }
     }
 }

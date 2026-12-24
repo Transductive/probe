@@ -1,0 +1,21 @@
+services:
+  probe:
+    environment:
+      PROBE_ADMISSION_QUEUE_BACKEND: rabbitmq
+      PROBE_RABBITMQ_URL: ${PROBE_RABBITMQ_URL:-amqp://probe:probe-local-admission@rabbitmq:5672/probe}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  rabbitmq:
+    image: rabbitmq:4.2
+    environment:
+      RABBITMQ_DEFAULT_USER: probe
+      RABBITMQ_DEFAULT_PASS: probe-local-admission
+      RABBITMQ_DEFAULT_VHOST: probe
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 3s
+      timeout: 4s
+      retries: 15
+      start_period: 5s
