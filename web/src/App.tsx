@@ -744,7 +744,7 @@ function Docs() {
             title: "HTTP / SQL",
             meta: "OpenAPI 3.1 · Swagger UI",
             description:
-              "Submit SQL, consume cursors, and inspect engine admission.",
+              "Submit SQL, manage Iceberg catalogs, consume cursors, and inspect engine admission.",
           },
           {
             path: "/docs/graphql",

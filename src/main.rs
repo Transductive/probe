@@ -1,5 +1,6 @@
 mod activity;
 mod catalog;
+mod catalog_http;
 mod engine;
 mod engine_runtime;
 mod flight;

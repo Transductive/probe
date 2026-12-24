@@ -172,6 +172,7 @@ pub fn router(app: Arc<App>) -> Router {
     let subscriptions = GraphQLSubscription::new(schema.clone());
     let schema_sdl = schema.sdl();
     Router::new()
+        .merge(crate::catalog_http::router())
         .route("/health", get(|| async { StatusCode::OK }))
         .route("/v1/query", post(submit))
         .route("/v1/cursors/{id}", get(cursor))

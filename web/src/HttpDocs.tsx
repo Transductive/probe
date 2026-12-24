@@ -9,7 +9,10 @@ export default function HttpDocs() {
             API reference
           </a>
           <h1>HTTP API</h1>
-          <p>SQL submission, result cursors and pool telemetry.</p>
+          <p>
+            SQL submission, result cursors, catalog management and pool
+            telemetry.
+          </p>
         </div>
         <a className="outline-button" href="/docs/openapi.json" download>
           OpenAPI JSON <ArrowDownToLine size={16} />

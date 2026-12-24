@@ -3,10 +3,14 @@
   "info": {
     "title": "Probe HTTP API",
     "version": "0.1.0",
-    "description": "Read-only SQL queries with streaming NDJSON or Arrow IPC results. One SQL statement per request. A cursor can be claimed once by HTTP or Arrow Flight."
+    "description": "Read-only SQL queries with streaming NDJSON or Arrow IPC results, plus HTTP catalog management. One SQL statement per request. A cursor can be claimed once by HTTP or Arrow Flight."
   },
   "servers": [{ "url": "/" }],
-  "tags": [{ "name": "Queries" }, { "name": "Admission & health" }],
+  "tags": [
+    { "name": "Queries" },
+    { "name": "Catalog management" },
+    { "name": "Admission & health" }
+  ],
   "paths": {
     "/v1/query": {
       "post": {
@@ -107,6 +111,279 @@
         }
       }
     },
+    "/v1/catalogs": {
+      "get": {
+        "tags": ["Catalog management"],
+        "summary": "List registered catalogs",
+        "operationId": "listCatalogs",
+        "responses": {
+          "200": {
+            "description": "Catalog names, kinds and sources; connection properties are omitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["catalogs"],
+                  "properties": {
+                    "catalogs": {
+                      "type": "array",
+                      "items": { "$ref": "#/components/schemas/CatalogSummary" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": ["Catalog management"],
+        "summary": "Register an Iceberg catalog",
+        "description": "Connects an Iceberg REST or AWS Glue catalog, checks namespace access, persists the registration, and makes it available to all engines.",
+        "operationId": "addCatalog",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CatalogConfig" },
+              "examples": {
+                "rest": {
+                  "value": {
+                    "name": "lakehouse",
+                    "kind": "rest",
+                    "properties": {
+                      "uri": "http://iceberg:8181",
+                      "warehouse": "s3://example-warehouse"
+                    }
+                  }
+                },
+                "glue": {
+                  "value": {
+                    "name": "glue",
+                    "kind": "glue",
+                    "properties": {
+                      "warehouse": "s3://example-warehouse",
+                      "region_name": "us-east-1"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Registered catalog",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CatalogSummary" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "409": { "$ref": "#/components/responses/CatalogConflict" },
+          "422": { "$ref": "#/components/responses/InvalidBody" },
+          "500": {
+            "description": "Registration could not be saved",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          },
+          "502": { "$ref": "#/components/responses/CatalogUpstream" }
+        }
+      }
+    },
+    "/v1/catalogs/{catalog}/databases": {
+      "parameters": [
+        {
+          "name": "catalog",
+          "in": "path",
+          "required": true,
+          "schema": { "type": "string" },
+          "example": "lakehouse"
+        }
+      ],
+      "get": {
+        "tags": ["Catalog management"],
+        "summary": "List databases in a catalog",
+        "operationId": "listDatabases",
+        "responses": {
+          "200": {
+            "description": "Root Iceberg namespaces",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "databases": {
+                      "type": "array",
+                      "items": { "type": "string" }
+                    }
+                  },
+                  "required": ["databases"]
+                }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/CatalogNotFound" },
+          "502": { "$ref": "#/components/responses/CatalogUpstream" }
+        }
+      },
+      "post": {
+        "tags": ["Catalog management"],
+        "summary": "Create an Iceberg database (namespace)",
+        "operationId": "addDatabase",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/DatabaseRequest" },
+              "example": { "name": "analytics", "properties": {} }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created database",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["catalog", "name"],
+                  "properties": {
+                    "catalog": { "type": "string" },
+                    "name": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/CatalogNotFound" },
+          "409": { "$ref": "#/components/responses/CatalogConflict" },
+          "422": { "$ref": "#/components/responses/InvalidBody" },
+          "501": { "$ref": "#/components/responses/CatalogUnsupported" },
+          "502": { "$ref": "#/components/responses/CatalogUpstream" }
+        }
+      }
+    },
+    "/v1/catalogs/{catalog}/databases/{database}/tables": {
+      "parameters": [
+        {
+          "name": "catalog",
+          "in": "path",
+          "required": true,
+          "schema": { "type": "string" },
+          "example": "lakehouse"
+        },
+        {
+          "name": "database",
+          "in": "path",
+          "required": true,
+          "schema": { "type": "string" },
+          "example": "analytics"
+        }
+      ],
+      "get": {
+        "tags": ["Catalog management"],
+        "summary": "List tables in a database",
+        "operationId": "listTables",
+        "responses": {
+          "200": {
+            "description": "Table names",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["tables"],
+                  "properties": {
+                    "tables": { "type": "array", "items": { "type": "string" } }
+                  }
+                }
+              }
+            }
+          },
+          "404": { "$ref": "#/components/responses/CatalogNotFound" },
+          "502": { "$ref": "#/components/responses/CatalogUpstream" }
+        }
+      },
+      "post": {
+        "tags": ["Catalog management"],
+        "summary": "Create or register an Iceberg table",
+        "description": "Provide an Iceberg schema to create an empty table, or a metadata_location to register an existing Iceberg table. The catalog handles storage and metadata. SQL queries remain read-only.",
+        "operationId": "addTable",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  { "$ref": "#/components/schemas/CreateTableRequest" },
+                  { "$ref": "#/components/schemas/RegisterTableRequest" }
+                ]
+              },
+              "examples": {
+                "create": {
+                  "value": {
+                    "name": "events",
+                    "schema": {
+                      "type": "struct",
+                      "schema-id": 0,
+                      "fields": [
+                        {
+                          "id": 1,
+                          "name": "event_id",
+                          "required": true,
+                          "type": "long"
+                        },
+                        {
+                          "id": 2,
+                          "name": "event_type",
+                          "required": false,
+                          "type": "string"
+                        }
+                      ]
+                    }
+                  }
+                },
+                "register": {
+                  "value": {
+                    "name": "existing_events",
+                    "metadata_location": "s3://example-warehouse/events/metadata/00001.metadata.json"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created or registered table",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["catalog", "database", "name"],
+                  "properties": {
+                    "catalog": { "type": "string" },
+                    "database": { "type": "string" },
+                    "name": { "type": "string" }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/CatalogNotFound" },
+          "409": { "$ref": "#/components/responses/CatalogConflict" },
+          "422": { "$ref": "#/components/responses/InvalidBody" },
+          "501": { "$ref": "#/components/responses/CatalogUnsupported" },
+          "502": { "$ref": "#/components/responses/CatalogUpstream" }
+        }
+      }
+    },
     "/v1/engines": {
       "get": {
         "tags": ["Admission & health"],
@@ -152,6 +429,42 @@
   },
   "components": {
     "responses": {
+      "CatalogConflict": {
+        "description": "Catalog, database, or table already exists",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "CatalogNotFound": {
+        "description": "Catalog or database not found",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "CatalogUpstream": {
+        "description": "Iceberg catalog connection or operation failed",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "CatalogUnsupported": {
+        "description": "The selected catalog does not support this operation",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "InvalidBody": {
+        "description": "JSON request body does not match the expected schema",
+        "content": { "text/plain": { "schema": { "type": "string" } } }
+      },
       "BadRequest": {
         "description": "Invalid or unsupported SQL or catalog",
         "content": {
@@ -186,6 +499,87 @@
       }
     },
     "schemas": {
+      "CatalogSummary": {
+        "type": "object",
+        "required": ["name", "kind", "source"],
+        "properties": {
+          "name": { "type": "string" },
+          "kind": { "type": "string", "enum": ["local", "rest", "glue"] },
+          "source": { "type": "string", "enum": ["builtin", "boot", "runtime"] }
+        }
+      },
+      "CatalogConfig": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "kind"],
+        "properties": {
+          "name": { "type": "string" },
+          "kind": { "type": "string", "enum": ["rest", "glue"] },
+          "properties": {
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "description": "Iceberg catalog configuration properties"
+          }
+        }
+      },
+      "DatabaseRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string" },
+          "properties": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          }
+        }
+      },
+      "CreateTableRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "schema"],
+        "properties": {
+          "name": { "type": "string" },
+          "schema": {
+            "type": "object",
+            "required": ["type", "fields"],
+            "description": "Native Iceberg schema JSON, with field IDs, names, required flags, and Iceberg types",
+            "properties": {
+              "type": { "const": "struct" },
+              "schema-id": { "type": "integer" },
+              "fields": { "type": "array", "items": { "type": "object" } }
+            }
+          },
+          "location": {
+            "type": "string",
+            "description": "Optional table storage location; defaults to the catalog's warehouse"
+          },
+          "partition_spec": {
+            "type": "object",
+            "description": "Optional Iceberg partition spec JSON"
+          },
+          "sort_order": {
+            "type": "object",
+            "description": "Optional Iceberg sort order JSON"
+          },
+          "properties": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          }
+        }
+      },
+      "RegisterTableRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "metadata_location"],
+        "properties": {
+          "name": { "type": "string" },
+          "metadata_location": {
+            "type": "string",
+            "description": "Location of an existing Iceberg table metadata JSON file"
+          }
+        }
+      },
       "Error": {
         "type": "object",
         "required": ["error"],

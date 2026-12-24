@@ -73,6 +73,280 @@ async fn body(response: axum::response::Response) -> bytes::Bytes {
 }
 
 #[tokio::test]
+async fn catalog_management_persists_and_updates_all_engines() {
+    use axum::{Json, extract::State, response::IntoResponse, routing::get as route_get};
+    use iceberg::{
+        TableCreation,
+        spec::{Schema, TableMetadataBuilder},
+    };
+    use std::sync::Mutex;
+
+    let schema = json!({
+        "type": "struct", "schema-id": 0,
+        "fields": [{"id": 1, "name": "event_id", "required": true, "type": "long"}]
+    });
+    let metadata = TableMetadataBuilder::from_table_creation(
+        TableCreation::builder()
+            .name("events".into())
+            .location("file:///tmp/probe-catalog-test/events".into())
+            .schema(serde_json::from_value::<Schema>(schema.clone()).unwrap())
+            .build(),
+    )
+    .unwrap()
+    .build()
+    .unwrap()
+    .metadata;
+    let load_table = json!({
+        "metadata-location": "file:///tmp/probe-catalog-test/events/metadata/00000.metadata.json",
+        "metadata": metadata
+    });
+    #[derive(Default)]
+    struct Fixture {
+        database: bool,
+        tables: Vec<String>,
+        table_response: Value,
+    }
+    let fixture = Arc::new(Mutex::new(Fixture {
+        table_response: load_table,
+        ..Default::default()
+    }));
+    let iceberg = Router::new()
+        .route(
+            "/v1/config",
+            route_get(|| async { Json(json!({"defaults": {}, "overrides": {}})) }),
+        )
+        .route(
+            "/v1/namespaces",
+            route_get(|State(state): State<Arc<Mutex<Fixture>>>| async move {
+                let namespaces = if state.lock().unwrap().database {
+                    vec![vec!["analytics"]]
+                } else {
+                    Vec::new()
+                };
+                Json(json!({"namespaces": namespaces}))
+            })
+            .post(
+                |State(state): State<Arc<Mutex<Fixture>>>, Json(request): Json<Value>| async move {
+                    assert_eq!(request["namespace"], json!(["analytics"]));
+                    let mut state = state.lock().unwrap();
+                    if state.database {
+                        return StatusCode::CONFLICT.into_response();
+                    }
+                    state.database = true;
+                    Json(json!({"namespace": ["analytics"], "properties": request.get("properties").cloned().unwrap_or_else(|| json!({}))}))
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/v1/namespaces/analytics/tables",
+            route_get(|State(state): State<Arc<Mutex<Fixture>>>| async move {
+                let state = state.lock().unwrap();
+                if !state.database {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                let identifiers: Vec<_> = state
+                    .tables
+                    .iter()
+                    .map(|name| json!({"namespace": ["analytics"], "name": name}))
+                    .collect();
+                Json(json!({"identifiers": identifiers})).into_response()
+            })
+            .post(
+                |State(state): State<Arc<Mutex<Fixture>>>, Json(request): Json<Value>| async move {
+                    assert_eq!(request["name"], "events");
+                    assert_eq!(request["schema"]["fields"][0]["name"], "event_id");
+                    let mut state = state.lock().unwrap();
+                    if state.tables.iter().any(|name| name == "events") {
+                        return StatusCode::CONFLICT.into_response();
+                    }
+                    state.tables.push("events".into());
+                    Json(state.table_response.clone()).into_response()
+                },
+            ),
+        )
+        .route(
+            "/v1/namespaces/analytics/register",
+            axum::routing::post(
+                |State(state): State<Arc<Mutex<Fixture>>>, Json(request): Json<Value>| async move {
+                    assert_eq!(request["name"], "imported");
+                    assert_eq!(
+                        request["metadata-location"],
+                        "file:///tmp/probe-catalog-test/events/metadata/00000.metadata.json"
+                    );
+                    let mut state = state.lock().unwrap();
+                    state.tables.push("imported".into());
+                    Json(state.table_response.clone())
+                },
+            ),
+        )
+        .route(
+            "/v1/namespaces/analytics/tables/events",
+            route_get(|State(state): State<Arc<Mutex<Fixture>>>| async move {
+                Json(state.lock().unwrap().table_response.clone())
+            }),
+        )
+        .with_state(fixture);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, iceberg).await.unwrap() });
+
+    let registry =
+        std::env::temp_dir().join(format!("probe-catalog-test-{}.json", uuid::Uuid::new_v4()));
+    let config = |name: &str| json!({"name": name, "kind": "rest", "properties": {"uri": uri}});
+    let boot = || vec![serde_json::from_value(config("boot")).unwrap()];
+    let make_app = || async {
+        Arc::new(App {
+            pool: EnginePool::new(
+                3,
+                Policy::RoundRobin,
+                Catalogs::test_config(boot(), registry.clone()).unwrap(),
+                AdmissionConfig::default(),
+            )
+            .await
+            .unwrap(),
+            cursors: Cursors::new(Duration::from_secs(60), 16),
+            inline_rows: 100,
+            inline_bytes: 1024 * 1024,
+        })
+    };
+    let app = make_app().await;
+    let router = http::router(app.clone());
+    let initial: Value =
+        serde_json::from_slice(&body(get(&router, "/v1/catalogs").await).await).unwrap();
+    assert_eq!(initial["catalogs"][0]["source"], "builtin");
+    assert_eq!(
+        initial["catalogs"][1],
+        json!({"name": "boot", "kind": "rest", "source": "boot"})
+    );
+
+    let (first, duplicate) = tokio::join!(
+        post(&router, "/v1/catalogs", config("lake")),
+        post(&router, "/v1/catalogs", config("lake"))
+    );
+    let mut statuses = [first.status(), duplicate.status()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::CONFLICT]);
+    assert_eq!(
+        post(&router, "/v1/catalogs", config("second"))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        post(&router, "/v1/catalogs", config("local"))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post(&router, "/v1/catalogs", config("boot")).await.status(),
+        StatusCode::CONFLICT
+    );
+    let databases = "/v1/catalogs/lake/databases";
+    let tables_path = "/v1/catalogs/lake/databases/analytics/tables";
+    assert_eq!(
+        post(&router, databases, json!({"name": "analytics"}))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        post(&router, databases, json!({"name": "analytics"}))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post(
+            &router,
+            "/v1/catalogs/local/databases",
+            json!({"name": "analytics"})
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post(
+            &router,
+            "/v1/catalogs/missing/databases",
+            json!({"name": "analytics"})
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        post(
+            &router,
+            tables_path,
+            json!({"name":"events", "schema":schema})
+        )
+        .await
+        .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        post(
+            &router,
+            tables_path,
+            json!({"name":"events", "schema":schema})
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(post(&router, tables_path, json!({"name":"imported", "metadata_location":"file:///tmp/probe-catalog-test/events/metadata/00000.metadata.json"})).await.status(), StatusCode::CREATED);
+    let databases: Value =
+        serde_json::from_slice(&body(get(&router, databases).await).await).unwrap();
+    assert_eq!(databases["databases"], json!(["analytics"]));
+    let tables: Value =
+        serde_json::from_slice(&body(get(&router, tables_path).await).await).unwrap();
+    assert_eq!(tables["tables"], json!(["events", "imported"]));
+
+    for _ in 0..3 {
+        let response = post(&router, "/v1/query", json!({"catalog": "lake", "database": "analytics", "sql": "SELECT count(*) AS n FROM events"})).await;
+        let status = response.status();
+        let bytes = body(response).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let result: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["rows"], json!([{"n": 0}]));
+    }
+    let loads = serde_json::to_value(app.pool.loads()).unwrap();
+    assert!(
+        loads
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|engine| engine["total_queries"] == 1)
+    );
+    drop(router);
+    drop(app);
+    let restarted = http::router(make_app().await);
+    let catalogs: Value =
+        serde_json::from_slice(&body(get(&restarted, "/v1/catalogs").await).await).unwrap();
+    assert_eq!(
+        catalogs["catalogs"][2],
+        json!({"name": "lake", "kind": "rest", "source": "runtime"})
+    );
+    assert_eq!(
+        catalogs["catalogs"][3],
+        json!({"name": "second", "kind": "rest", "source": "runtime"})
+    );
+    let restored: Value =
+        serde_json::from_slice(&body(get(&restarted, tables_path).await).await).unwrap();
+    assert_eq!(restored["tables"], json!(["events", "imported"]));
+    std::fs::remove_file(registry).unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn bounded_admission_rejects_overflow_and_releases_on_cancel() {
     let app = Arc::new(App {
         pool: EnginePool::new(

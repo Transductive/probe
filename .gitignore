@@ -1,5 +1,7 @@
 /target
 .env
 /config.json
+/config/catalogs.runtime.json
+/config/.probe-catalogs-*.tmp
 /web/node_modules
 /web/dist

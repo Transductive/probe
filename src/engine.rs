@@ -164,7 +164,6 @@ struct Engine {
     runtime: EngineRuntime,
     resources: EngineResources,
     concurrency: usize,
-    catalogs: Arc<CatalogClients>,
 }
 
 impl Engine {
@@ -334,6 +333,7 @@ impl Drop for Queued<'_> {
 
 pub struct EnginePool {
     engines: Vec<Arc<Engine>>,
+    catalogs: Arc<CatalogClients>,
     policy: Policy,
     next: Mutex<usize>,
     metrics: Arc<Metrics>,
@@ -379,15 +379,9 @@ impl EnginePool {
                 && resources.memory_threshold <= 1.0,
             "utilization thresholds must be in (0, 1]"
         );
-        let catalogs = Arc::new(catalogs);
         let mut engines = Vec::with_capacity(size);
         for id in 0..size {
             let runtime = EngineRuntime::new(id, resources.cpu_threads)?;
-            let config = catalogs.clone();
-            let clients = runtime
-                .handle()
-                .spawn(async move { config.connect().await })
-                .await??;
             let datafusion_runtime = RuntimeEnvBuilder::new()
                 .with_memory_limit(resources.memory_bytes, 1.0)
                 .build_arc()?;
@@ -403,9 +397,13 @@ impl EnginePool {
                 runtime,
                 resources,
                 concurrency: admission.concurrency_per_engine,
-                catalogs: Arc::new(clients),
             }));
         }
+        let handles = engines
+            .iter()
+            .map(|engine| engine.runtime.handle().clone())
+            .collect();
+        let catalogs = Arc::new(CatalogClients::connect(catalogs, handles).await?);
         let sampled_engines: Vec<_> = engines.iter().map(Arc::downgrade).collect();
         let meter = opentelemetry::global::meter("probe");
         let samples = sampled_engines.clone();
@@ -484,6 +482,7 @@ impl EnginePool {
             .build();
         Ok(Self {
             engines,
+            catalogs,
             policy,
             next: Mutex::new(0),
             metrics: Arc::new(Metrics::new()),
@@ -504,6 +503,10 @@ impl EnginePool {
 
     pub fn loads(&self) -> Vec<EngineLoad> {
         self.engines.iter().map(|engine| engine.load()).collect()
+    }
+
+    pub fn catalogs(&self) -> &CatalogClients {
+        &self.catalogs
     }
 
     pub fn sample_resources(&self) {
@@ -684,13 +687,14 @@ impl EnginePool {
         trace.assign(lease.engine.id);
         lease.activity = Some(trace);
         let context = lease.engine.context.clone();
-        let catalogs = lease.engine.catalogs.clone();
+        let catalogs = self.catalogs.clone();
+        let engine_id = lease.engine.id;
         let reservation = lease.reservation.clone();
         let (schema_sender, schema_receiver) = oneshot::channel();
         let (batch_sender, batch_receiver) = mpsc::channel(1);
         let task = AbortOnDropHandle::new(lease.engine.runtime.handle().spawn(async move {
             let _reservation = reservation;
-            match prepare_query(context, catalogs, request).await {
+            match prepare_query(context, catalogs, engine_id, request).await {
                 Ok(mut stream) => {
                     if schema_sender.send(Ok(stream.schema())).is_err() {
                         return;
@@ -736,6 +740,7 @@ impl EnginePool {
 async fn prepare_query(
     base: SessionContext,
     catalogs: Arc<CatalogClients>,
+    engine_id: usize,
     request: QueryRequest,
 ) -> Result<SendableRecordBatchStream> {
     let engine_state = base.state();
@@ -759,7 +764,7 @@ async fn prepare_query(
         "only a single read-only SQL query is allowed"
     );
     let provider = catalogs
-        .provider(&request.catalog, &request.database)
+        .provider(engine_id, &request.catalog, &request.database)
         .await?;
     context.register_catalog(&request.catalog, provider);
     let options = SQLOptions::new()

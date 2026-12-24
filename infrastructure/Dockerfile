@@ -20,7 +20,11 @@ FROM debian:bookworm-slim
 RUN apt-get update -qq && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=build /probe /usr/local/bin/probe
 COPY --from=ui /web/dist /usr/local/share/probe/ui
-ENV PROBE_UI_DIR=/usr/local/share/probe/ui
+COPY config/catalogs.json /etc/probe/catalogs.json
+RUN mkdir -p /var/lib/probe && chown 65532:65532 /var/lib/probe
+ENV PROBE_UI_DIR=/usr/local/share/probe/ui \
+    PROBE_CATALOG_CONFIG=/etc/probe/catalogs.json \
+    PROBE_CATALOG_REGISTRY=/var/lib/probe/catalogs.runtime.json
 USER 65532:65532
 EXPOSE 8080 50051
 ENTRYPOINT ["/usr/local/bin/probe"]

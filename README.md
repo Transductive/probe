@@ -12,7 +12,7 @@ cargo run --locked
 
 Probe listens on `127.0.0.1:8080` for HTTP (including cleartext HTTP/2) and `127.0.0.1:50051` for Flight. The API has no authentication. The built-in `local` catalog and `public` database support SQL expressions and generated data for development.
 
-To query Iceberg, set `PROBE_CATALOG_CONFIG` to the path of a JSON file containing named catalogs. See [catalogs.example.json](catalogs.example.json). The REST and Glue properties are passed to the respective Iceberg catalog builders. Use the service's AWS credential chain or configure catalog/storage credentials through your deployment environment. The catalog configuration is server-side and queries cannot supply connection properties.
+Boot-time Iceberg catalogs are loaded from [config/catalogs.json](config/catalogs.json), or the file specified by `PROBE_CATALOG_CONFIG`. The file ships with an empty catalog list; the built-in `local.public` development catalog is always available. See [catalogs.example.json](catalogs.example.json) for REST and Glue configurations. The properties are passed to the respective Iceberg catalog builders. Use the service's AWS credential chain or configure catalog/storage credentials through your deployment environment. Query requests select a registered catalog by name.
 
 ## HTTP API
 
@@ -40,6 +40,32 @@ curl --http2-prior-knowledge 'http://localhost:8080/v1/cursors/<id>?format=arrow
 NDJSON emits a JSON object per row with newlines between records. Arrow streams use `application/vnd.apache.arrow.stream`. Set `response_type` in the query request to `json`, `ndjson`, or `arrow` to select inline representation and the suggested cursor format. A cursor's `format` parameter can override that preference. Each cursor is single-use across protocols, expires automatically, and cancellation drops the active query iterator.
 
 `GET /v1/engines` reports active and total queries per engine and the selected pool policy.
+
+### Catalog management (HTTP only)
+
+| Method | Route | Operation |
+| --- | --- | --- |
+| GET, POST | `/v1/catalogs` | List or register an Iceberg REST or Glue catalog |
+| GET, POST | `/v1/catalogs/{catalog}/databases` | List or create top-level Iceberg namespaces |
+| GET, POST | `/v1/catalogs/{catalog}/databases/{database}/tables` | List, create, or register Iceberg tables |
+
+Register a catalog using the same configuration object as in the boot file. Probe checks namespace access, creates clients on every engine, and saves the registration to `PROBE_CATALOG_REGISTRY` (locally `config/catalogs.runtime.json`) before publishing it. The runtime registry is reloaded at startup. The Compose service mounts the boot file read-only and keeps the runtime registry in a named volume. Set `PROBE_CATALOG_CONFIG_FILE` to use a different host boot file with Compose. Catalog listings include names, kinds, and sources without returning connection properties.
+
+```sh
+curl -X POST http://localhost:8080/v1/catalogs \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"lakehouse","kind":"rest","properties":{"uri":"http://iceberg:8181","warehouse":"s3://example-warehouse"}}'
+
+curl -X POST http://localhost:8080/v1/catalogs/lakehouse/databases \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"analytics","properties":{}}'
+
+curl -X POST http://localhost:8080/v1/catalogs/lakehouse/databases/analytics/tables \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"events","schema":{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"event_id","required":true,"type":"long"}]}}'
+```
+
+Creating a table accepts native Iceberg schema JSON, optional `location`, `partition_spec`, `sort_order`, and string-valued `properties`. To register an existing Iceberg table, send its name and `metadata_location` instead of a schema. These operations use the catalog's native Iceberg APIs; the subsequent query sees the latest namespace and table metadata on any engine. Successful writes return HTTP 201, conflicts return 409, and missing catalogs or namespaces return 404. The built-in local catalog is read-only. SQL and GraphQL and Flight query interfaces remain read-only.
 
 ## Arrow Flight
 
@@ -104,7 +130,8 @@ Each subscription event contains one DataFusion record batch encoded as JSON row
 | `PROBE_QUEUE_CAPACITY` | `64` | Maximum queries waiting for admission across the pool |
 | `PROBE_SATURATION_POLICY` | `queue` | `queue`, `reject`, or `queue_with_deadline` when all engines are saturated |
 | `PROBE_QUEUE_DEADLINE_MS` | `30000` | Maximum wait for `queue_with_deadline` |
-| `PROBE_CATALOG_CONFIG` | unset | Path to server-side catalog JSON |
+| `PROBE_CATALOG_CONFIG` | `config/catalogs.json` | Boot-time catalog configuration |
+| `PROBE_CATALOG_REGISTRY` | `config/catalogs.runtime.json` | Writable, persistent runtime catalog configuration |
 | `PROBE_INLINE_ROWS` | `1000` | Inline row limit |
 | `PROBE_INLINE_BYTES` | `1048576` | Inline Arrow memory and JSON size limit |
 | `PROBE_CURSOR_TTL_SECONDS` | `60` | Time allowed to claim a cursor |
@@ -147,9 +174,9 @@ The Flight reference is generated from the Apache Arrow Rust version pinned in C
 docker run --rm -v "$PWD/web/public/docs/flight:/protos:ro" -v "$PWD/web/public/docs/flight:/out" pseudomuto/protoc-gen-doc:1.5.1 --doc_opt=html,reference.html Flight.proto
 ```
 
-The Dockerized service uses the built-in local catalog. To run Probe on the host with a custom Iceberg catalog configuration, start only the infrastructure services using `docker compose -f infrastructure/compose.yaml up -d collector prometheus loki grafana` and set `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317` when launching Probe. Structured Probe events are sent to Loki via OTLP and console output remains available. Grafana provisions both datasources automatically.
+To run Probe on the host with a custom Iceberg catalog configuration, start only the infrastructure services using `docker compose -f infrastructure/compose.yaml up -d collector prometheus loki grafana` and set `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317` when launching Probe. Structured Probe events are sent to Loki via OTLP and console output remains available. Grafana provisions both datasources automatically.
 
-Stop the stack with `docker compose -f infrastructure/compose.yaml down`. Prometheus, Loki, and Grafana data persist in named volumes.
+Stop the stack with `docker compose -f infrastructure/compose.yaml down`. Prometheus, Loki, Grafana, and runtime catalog registrations persist in named volumes.
 
 ## Tests
 

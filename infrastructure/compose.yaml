@@ -19,12 +19,17 @@ services:
       PROBE_SATURATION_POLICY: ${PROBE_SATURATION_POLICY:-queue}
       PROBE_QUEUE_DEADLINE_MS: ${PROBE_QUEUE_DEADLINE_MS:-30000}
       PROBE_POOL_POLICY: ${PROBE_POOL_POLICY:-round_robin}
+      PROBE_CATALOG_CONFIG: /etc/probe/catalogs.json
+      PROBE_CATALOG_REGISTRY: /var/lib/probe/catalogs.runtime.json
       OTEL_EXPORTER_OTLP_ENDPOINT: http://collector:4317
       OTEL_METRIC_EXPORT_INTERVAL: 5000
       RUST_LOG: ${PROBE_LOG_FILTER:-warn,probe=info}
     ports:
       - "127.0.0.1:8080:8080"
       - "127.0.0.1:50051:50051"
+    volumes:
+      - ${PROBE_CATALOG_CONFIG_FILE:-../config/catalogs.json}:/etc/probe/catalogs.json:ro
+      - probe-catalogs:/var/lib/probe
     depends_on:
       - collector
     stop_signal: SIGINT
@@ -79,6 +84,7 @@ services:
       - loki
 
 volumes:
+  probe-catalogs:
   prometheus-data:
   loki-data:
   grafana-data:
