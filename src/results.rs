@@ -71,6 +71,14 @@ impl Batches {
         self.schema.clone()
     }
 
+    pub fn query_id(&self) -> &str {
+        &self.stream.query_id
+    }
+
+    pub fn engine_id(&self) -> usize {
+        self.stream.engine_id
+    }
+
     pub async fn next(&mut self) -> Option<Result<RecordBatch>> {
         match self.buffered.pop_front() {
             Some(batch) => Some(Ok(batch)),

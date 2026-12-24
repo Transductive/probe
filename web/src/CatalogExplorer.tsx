@@ -1,8 +1,9 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import {
   ChevronRight,
   CircleAlert,
   Database,
+  ArrowUpRight,
   FolderOpen,
   Layers3,
   LoaderCircle,
@@ -16,51 +17,12 @@ import CatalogDialog from "./CatalogDialog";
 import {
   catalogsUrl,
   databasesUrl,
-  requestJson,
   tablesUrl,
   type CatalogSummary,
   type CreateTarget,
 } from "./catalogApi";
 import "./catalogs.css";
-
-interface Resource<T> {
-  data?: T;
-  error?: string;
-  loading: boolean;
-}
-
-function useCollection<T>(
-  url: string | undefined,
-  revision: number,
-): Resource<T> {
-  const [state, setState] = useState<
-    Resource<T> & { url: string; revision: number }
-  >();
-  useEffect(() => {
-    if (!url) return;
-    const controller = new AbortController();
-    setState({ url, revision, loading: true });
-    requestJson<T>(url, { signal: controller.signal })
-      .then((data) => {
-        if (!controller.signal.aborted)
-          setState({ url, revision, data, loading: false });
-      })
-      .catch((err: unknown) => {
-        if (!controller.signal.aborted)
-          setState({
-            url,
-            revision,
-            error: err instanceof Error ? err.message : "Unable to load.",
-            loading: false,
-          });
-      });
-    return () => controller.abort();
-  }, [url, revision]);
-  if (!url) return { loading: false };
-  return state?.url === url && state.revision === revision
-    ? state
-    : { loading: true };
-}
+import { useCollection, type Resource } from "./useCollection";
 
 const kindLabels: Record<CatalogSummary["kind"], string> = {
   local: "Local development",
@@ -399,14 +361,20 @@ export default function CatalogExplorer() {
           <ul className="catalog-list">
             {filteredTables.map((name) => (
               <li key={name}>
-                <div className="catalog-row">
+                <a
+                  className="catalog-row catalog-selectable"
+                  href={`#/sql?${new URLSearchParams({ catalog: catalog!.name, database: database!, table: name })}`}
+                  aria-label={`Query table ${name}`}
+                  title="Open table in SQL workspace"
+                >
                   <span className="catalog-row-icon">
                     <Table2 size={17} />
                   </span>
                   <span className="catalog-row-main">
                     <strong title={name}>{name}</strong>
                   </span>
-                </div>
+                  <ArrowUpRight size={15} className="catalog-chevron" />
+                </a>
               </li>
             ))}
           </ul>

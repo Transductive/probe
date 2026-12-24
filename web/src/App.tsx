@@ -11,6 +11,7 @@ import {
   CircleAlert,
   CircleDot,
   Cpu,
+  Code2,
   Database,
   ExternalLink,
   GitBranch,
@@ -27,6 +28,7 @@ import type { AdminSnapshot, Engine, QueryActivity } from "./types";
 const HttpDocs = lazy(() => import("./HttpDocs"));
 const GraphqlDocs = lazy(() => import("./GraphqlDocs"));
 const CatalogExplorer = lazy(() => import("./CatalogExplorer"));
+const SqlWorkspace = lazy(() => import("./SqlWorkspace"));
 const transports = [
   { id: "http", title: "HTTP / SQL", icon: Globe },
   { id: "graphql", title: "GraphQL", icon: Braces },
@@ -140,6 +142,9 @@ function Sidebar({ path }: { path: string }) {
         <div className="nav-label">Workspace</div>
         <NavLink to="/" path={path} icon={Workflow}>
           Query console
+        </NavLink>
+        <NavLink to="/sql" path={path} icon={Code2}>
+          SQL workspace
         </NavLink>
         <NavLink to="/catalogs" path={path} icon={Database}>
           Catalog explorer
@@ -843,10 +848,12 @@ function FlightDocs() {
 }
 
 export default function App() {
-  const path = useRoute();
+  const route = useRoute();
+  const [path, search] = route.split("?", 2);
   const telemetry = useSnapshot();
   const doc = path.startsWith("/docs");
   const catalogExplorer = path === "/catalogs";
+  const sqlWorkspace = path === "/sql";
   return (
     <div className="app-shell">
       <Sidebar path={path} />
@@ -858,7 +865,9 @@ export default function App() {
               ? "API reference"
               : catalogExplorer
                 ? "Catalog explorer"
-                : "Runtime"}
+                : sqlWorkspace
+                  ? "SQL workspace"
+                  : "Runtime"}
           </span>
           <div className="header-status">
             <i className={telemetry.error ? "offline-dot" : "status-dot"} />
@@ -883,6 +892,8 @@ export default function App() {
               <Docs />
             ) : catalogExplorer ? (
               <CatalogExplorer />
+            ) : sqlWorkspace ? (
+              <SqlWorkspace key={route} search={search ?? ""} />
             ) : (
               <Dashboard {...telemetry} />
             )}

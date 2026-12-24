@@ -554,6 +554,86 @@ async fn query_inline_and_read_only() {
 }
 
 #[tokio::test]
+async fn direct_http_stream_reports_query_identity_and_cancels() {
+    let router = http::router(app(Policy::RoundRobin).await);
+    let submission = |sql: &str, format: &str| json!({"catalog":"local", "database":"public", "sql":sql, "response_type":format, "stream":true});
+    let response = post(
+        &router,
+        "/v1/query",
+        submission("SELECT n FROM generate_series(1, 20000) AS t(n)", "arrow"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/vnd.apache.arrow.stream"
+    );
+    let query_id = response.headers()["x-probe-query-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(response.headers()["x-probe-engine-id"], "0");
+    let batches = StreamReader::try_new(Cursor::new(body(response).await), None).unwrap();
+    let rows: usize = batches.map(|batch| batch.unwrap().num_rows()).sum();
+    assert_eq!(rows, 20000);
+    let admin: Value =
+        serde_json::from_slice(&body(get(&router, "/v1/admin").await).await).unwrap();
+    assert_eq!(admin["pending_cursors"], 0);
+    assert_eq!(admin["traffic"]["recent"][0]["id"], query_id);
+    assert_eq!(admin["traffic"]["recent"][0]["status"], "completed");
+    let response = post(
+        &router,
+        "/v1/query",
+        submission("SELECT 42 AS answer", "ndjson"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-probe-engine-id"], "1");
+    assert_eq!(body(response).await.as_ref(), b"{\"answer\":42}\n");
+    assert_eq!(
+        post(&router, "/v1/query", submission("SELECT 1", "json"))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let response = post(
+        &router,
+        "/v1/query",
+        submission(
+            "SELECT n FROM generate_series(1, 10000000) AS t(n)",
+            "arrow",
+        ),
+    )
+    .await;
+    let cancelled_id = response.headers()["x-probe-query-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    drop(response);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let admin: Value =
+                serde_json::from_slice(&body(get(&router, "/v1/admin").await).await).unwrap();
+            if admin["engines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|engine| engine["active_queries"] == 0)
+            {
+                assert_eq!(admin["traffic"]["recent"][0]["id"], cancelled_id);
+                assert_eq!(admin["traffic"]["recent"][0]["status"], "cancelled");
+                assert_eq!(admin["pending_cursors"], 0);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cursor_preserves_preview_batches_and_is_single_use() {
     let router = http::router(app(Policy::RoundRobin).await);
     let response = post(

@@ -685,7 +685,9 @@ impl EnginePool {
             }
         };
         trace.assign(lease.engine.id);
+        let query_id = trace.id();
         lease.activity = Some(trace);
+        lease.outcome = "cancelled";
         let context = lease.engine.context.clone();
         let catalogs = self.catalogs.clone();
         let engine_id = lease.engine.id;
@@ -718,16 +720,27 @@ impl EnginePool {
                 }
             }
         }));
-        let schema = schema_receiver.await??;
+        let schema = match schema_receiver.await {
+            Ok(Ok(schema)) => schema,
+            Ok(Err(error)) => {
+                lease.outcome = "error";
+                return Err(error);
+            }
+            Err(error) => {
+                lease.outcome = "error";
+                return Err(error.into());
+            }
+        };
         lease
             .metrics
             .planning
             .record(lease.started.elapsed().as_secs_f64(), &lease.attributes);
-        lease.outcome = "cancelled";
         if let Some(trace) = &lease.activity {
             trace.status(QueryStatus::Streaming);
         }
         Ok(QueryStream {
+            query_id,
+            engine_id,
             schema,
             batches: batch_receiver,
             task,
@@ -778,6 +791,8 @@ async fn prepare_query(
 }
 
 pub struct QueryStream {
+    pub query_id: String,
+    pub engine_id: usize,
     schema: SchemaRef,
     batches: mpsc::Receiver<Result<RecordBatch>>,
     task: AbortOnDropHandle<()>,

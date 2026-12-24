@@ -16,7 +16,7 @@
       "post": {
         "tags": ["Queries"],
         "summary": "Submit a read-only SQL query",
-        "description": "Small results return inline. Larger results return a cursor that owns the remaining batch iterator. Requests may wait for engine capacity; a saturation rejection returns 429.",
+        "description": "Small results return inline. Larger results return a cursor that owns the remaining batch iterator. Set stream=true with response_type arrow or ndjson to stream the original batch iterator directly in the POST response. Requests may wait for engine capacity; a saturation rejection returns 429.",
         "operationId": "submitQuery",
         "requestBody": {
           "required": true,
@@ -34,7 +34,17 @@
         },
         "responses": {
           "200": {
-            "description": "Inline result",
+            "description": "Inline or direct streaming result",
+            "headers": {
+              "X-Probe-Query-Id": {
+                "description": "Query activity UUID, present for Arrow and NDJSON streaming responses",
+                "schema": { "type": "string", "format": "uuid" }
+              },
+              "X-Probe-Engine-Id": {
+                "description": "Zero-based DataFusion engine ID, present for Arrow and NDJSON streaming responses",
+                "schema": { "type": "integer", "minimum": 0 }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/InlineResult" }
@@ -592,6 +602,11 @@
           "catalog": { "type": "string", "example": "local" },
           "database": { "type": "string", "example": "public" },
           "sql": { "type": "string", "example": "SELECT 42 AS answer" },
+          "stream": {
+            "type": "boolean",
+            "default": false,
+            "description": "Stream the original iterator immediately with response_type arrow or ndjson, bypassing the inline threshold and cursor."
+          },
           "response_type": {
             "type": "string",
             "enum": ["json", "ndjson", "arrow", "jsonnd", "arrow_ipc"],

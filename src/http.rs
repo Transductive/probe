@@ -39,6 +39,8 @@ struct Submission {
     query: QueryRequest,
     #[serde(default)]
     response_type: Format,
+    #[serde(default)]
+    stream: bool,
 }
 
 #[derive(Deserialize)]
@@ -200,6 +202,18 @@ pub fn router(app: Arc<App>) -> Router {
 }
 
 async fn submit(State(app): State<Arc<App>>, Json(request): Json<Submission>) -> Response {
+    if request.stream {
+        if matches!(request.response_type, Format::Json) {
+            return failure(
+                StatusCode::BAD_REQUEST,
+                anyhow::anyhow!("stream=true requires response_type arrow or ndjson"),
+            );
+        }
+        return match app.pool.execute(request.query, "http").await {
+            Ok(stream) => stream_response(Batches::new(stream), request.response_type),
+            Err(error) => query_failure(error),
+        };
+    }
     let preview = match app
         .preview(
             request.query,
@@ -209,14 +223,7 @@ async fn submit(State(app): State<Arc<App>>, Json(request): Json<Submission>) ->
         .await
     {
         Ok(preview) => preview,
-        Err(error) => {
-            let status = if error.is::<AdmissionRejected>() {
-                StatusCode::TOO_MANY_REQUESTS
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            return failure(status, error);
-        }
+        Err(error) => return query_failure(error),
     };
     match preview {
         Preview::Inline(batches) => match request.response_type {
@@ -233,6 +240,15 @@ async fn submit(State(app): State<Arc<App>>, Json(request): Json<Submission>) ->
             }
         }
     }
+}
+
+fn query_failure(error: anyhow::Error) -> Response {
+    let status = if error.is::<AdmissionRejected>() {
+        StatusCode::TOO_MANY_REQUESTS
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    failure(status, error)
 }
 
 async fn cursor(
@@ -269,7 +285,9 @@ fn failure(status: StatusCode, error: anyhow::Error) -> Response {
 }
 
 fn stream_response(mut batches: Batches, format: Format) -> Response {
-    if matches!(format, Format::Arrow) {
+    let query_id = batches.query_id().to_owned();
+    let engine_id = batches.engine_id();
+    let mut response = if matches!(format, Format::Arrow) {
         let schema = batches.schema();
         let stream = async_stream::try_stream! {
             let mut writer = StreamWriter::try_new(Vec::new(), &schema).map_err(std::io::Error::other)?;
@@ -306,5 +324,17 @@ fn stream_response(mut batches: Batches, format: Format) -> Response {
             Body::from_stream(stream),
         )
             .into_response()
-    }
+    };
+    response.headers_mut().insert(
+        "x-probe-query-id",
+        query_id.parse().expect("UUID is a header value"),
+    );
+    response.headers_mut().insert(
+        "x-probe-engine-id",
+        engine_id
+            .to_string()
+            .parse()
+            .expect("engine id is a header value"),
+    );
+    response
 }

@@ -139,6 +139,10 @@ pub struct QueryTrace {
 }
 
 impl QueryTrace {
+    pub fn id(&self) -> String {
+        self.entry.lock().unwrap().id.clone()
+    }
+
     pub fn status(&self, status: QueryStatus) {
         let mut entry = self.entry.lock().unwrap();
         entry.status = status;

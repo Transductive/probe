@@ -39,6 +39,8 @@ curl --http2-prior-knowledge 'http://localhost:8080/v1/cursors/<id>?format=arrow
 
 NDJSON emits a JSON object per row with newlines between records. Arrow streams use `application/vnd.apache.arrow.stream`. Set `response_type` in the query request to `json`, `ndjson`, or `arrow` to select inline representation and the suggested cursor format. A cursor's `format` parameter can override that preference. Each cursor is single-use across protocols, expires automatically, and cancellation drops the active query iterator.
 
+For a direct streaming POST response, set `"stream": true` with `response_type` set to `arrow` or `ndjson`. This streams the original batch iterator immediately after planning. Streaming responses include `X-Probe-Query-Id` (the activity UUID) and `X-Probe-Engine-Id` (zero-based engine ID). Disconnecting cancels the stream and releases its engine reservation.
+
 `GET /v1/engines` reports active and total queries per engine and the selected pool policy.
 
 ### Catalog management (HTTP only)
@@ -161,6 +163,8 @@ The stack starts Probe, an OpenTelemetry Collector, Prometheus, Loki, and Grafan
 The Compose build includes the React console at [http://localhost:8080](http://localhost:8080). The query flow view polls the read-only `GET /v1/admin` endpoint and shows admission depth, pending cursors, engine resource utilization, query assignment, rows and batches produced, and recent query outcomes. Activity totals reset with the service, and the recent history is capped at 128 queries. Query text and individual result values are excluded from the activity history. The topology reports the current standalone node and its engine pool.
 
 The [catalog explorer](http://localhost:8080/#/catalogs) browses registered catalogs, databases and tables, and provides forms for adding REST and Glue catalogs, creating namespaces, creating Iceberg tables from schema JSON, or registering existing table metadata.
+
+The [SQL workspace](http://localhost:8080/#/sql) includes Monaco SQL highlighting, catalog and database selectors, a table browser, query cancellation, result metrics and a paginated preview. Open a table from the catalog explorer to generate a limited SELECT. The workspace decodes native Arrow IPC batches as they arrive. The preview retains up to 1,000 rows (fewer for wide results), while row and batch counts cover the full stream. Arrow IPC downloads preserve the original result bytes; NDJSON downloads encode the captured Arrow rows. The browser bounds the download buffer at 64 MiB. For larger results the explicit rerun-and-save controls stream a fresh native Arrow or NDJSON response directly to a file in a browser that supports the File System Access API.
 
 Visit [http://localhost:8080/docs](http://localhost:8080/docs) for the integrated references:
 
