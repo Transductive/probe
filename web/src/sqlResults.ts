@@ -39,7 +39,10 @@ export async function queryResponse(
 ) {
   const response = await fetch("/v1/query", {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json",
+      "x-probe-client-id": "probe-sql-workspace",
+    },
     body: JSON.stringify({ ...query, response_type: format, stream: true }),
     signal,
   });

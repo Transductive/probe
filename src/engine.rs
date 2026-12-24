@@ -27,7 +27,10 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
-    activity::{ActivityLog, ActivitySnapshot, QueryStatus, QueryTrace},
+    activity::{
+        ActivityLog, ActivitySnapshot, DeliveryChannel, DeliveryTrace, FlowEvent, QueryClient,
+        QueryDetail, QueryStatus, QueryTrace,
+    },
     catalog::{CatalogClients, Catalogs},
     engine_runtime::EngineRuntime,
 };
@@ -523,6 +526,14 @@ impl EnginePool {
         self.activity.snapshot()
     }
 
+    pub fn subscribe_activity(&self) -> tokio::sync::broadcast::Receiver<FlowEvent> {
+        self.activity.subscribe()
+    }
+
+    pub fn query_detail(&self, id: &str) -> Option<QueryDetail> {
+        self.activity.detail(id)
+    }
+
     pub fn admission_load(&self) -> AdmissionLoad {
         AdmissionLoad {
             enabled: self.admission.enabled,
@@ -664,15 +675,20 @@ impl EnginePool {
         &self,
         request: QueryRequest,
         transport: &'static str,
+        client: QueryClient,
     ) -> Result<QueryStream> {
         ensure!(
             !request.catalog.is_empty() && !request.database.is_empty(),
             "catalog and database are required"
         );
         ensure!(!request.sql.trim().is_empty(), "SQL is required");
-        let mut trace = self
-            .activity
-            .begin(transport, &request.catalog, &request.database);
+        let mut trace = self.activity.begin(
+            transport,
+            &request.catalog,
+            &request.database,
+            &request.sql,
+            client,
+        );
         let mut lease = match self.admit(transport, Some(&trace)).await {
             Ok(lease) => lease,
             Err(error) => {
@@ -686,6 +702,7 @@ impl EnginePool {
         };
         trace.assign(lease.engine.id);
         let query_id = trace.id();
+        let delivery = trace.delivery_trace();
         lease.activity = Some(trace);
         lease.outcome = "cancelled";
         let context = lease.engine.context.clone();
@@ -741,6 +758,7 @@ impl EnginePool {
         Ok(QueryStream {
             query_id,
             engine_id,
+            delivery,
             schema,
             batches: batch_receiver,
             task,
@@ -793,6 +811,7 @@ async fn prepare_query(
 pub struct QueryStream {
     pub query_id: String,
     pub engine_id: usize,
+    delivery: DeliveryTrace,
     schema: SchemaRef,
     batches: mpsc::Receiver<Result<RecordBatch>>,
     task: AbortOnDropHandle<()>,
@@ -803,6 +822,10 @@ pub struct QueryStream {
 impl QueryStream {
     pub fn schema(&self) -> SchemaRef {
         self.schema.clone()
+    }
+
+    pub fn delivered(&mut self, channel: DeliveryChannel, rows: usize, batches: usize) {
+        self.delivery.record(channel, rows as u64, batches as u64);
     }
 
     pub fn mark_cursor(&self, waiting: bool) {
@@ -840,7 +863,7 @@ impl QueryStream {
                     lease.metrics.batches.add(1, &lease.attributes);
                     lease.rows += batch.num_rows() as u64;
                     lease.batches += 1;
-                    if let Some(trace) = &lease.activity {
+                    if let Some(trace) = &mut lease.activity {
                         trace.batch(batch.num_rows() as u64);
                     }
                     lease

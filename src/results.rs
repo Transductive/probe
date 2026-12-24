@@ -13,7 +13,7 @@ use datafusion::arrow::{
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::engine::QueryStream;
+use crate::{activity::DeliveryChannel, engine::QueryStream};
 
 #[derive(Clone, Serialize, async_graphql::SimpleObject)]
 pub struct Column {
@@ -77,6 +77,10 @@ impl Batches {
 
     pub fn engine_id(&self) -> usize {
         self.stream.engine_id
+    }
+
+    pub fn delivered(&mut self, channel: DeliveryChannel, rows: usize, batches: usize) {
+        self.stream.delivered(channel, rows, batches);
     }
 
     pub async fn next(&mut self) -> Option<Result<RecordBatch>> {

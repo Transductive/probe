@@ -12,6 +12,7 @@ use tonic::{Request, Response, Status, Streaming};
 
 use crate::{
     App,
+    activity::{DeliveryChannel, QueryClient},
     engine::{AdmissionRejected, QueryRequest},
     results::Batches,
 };
@@ -38,6 +39,20 @@ fn query_error(error: anyhow::Error) -> Status {
     }
 }
 
+fn query_client<T>(request: &Request<T>) -> QueryClient {
+    QueryClient::new(
+        request.remote_addr(),
+        request
+            .metadata()
+            .get("x-probe-client-id")
+            .and_then(|value| value.to_str().ok()),
+        request
+            .metadata()
+            .get("user-agent")
+            .and_then(|value| value.to_str().ok()),
+    )
+}
+
 #[tonic::async_trait]
 impl FlightService for Flight {
     type HandshakeStream = FlightStream<HandshakeResponse>;
@@ -52,11 +67,12 @@ impl FlightService for Flight {
         &self,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
+        let client = query_client(&request);
         let descriptor = request.into_inner();
         let stream = self
             .0
             .pool
-            .execute(query(&descriptor)?, "flight")
+            .execute(query(&descriptor)?, "flight", client)
             .await
             .map_err(query_error)?;
         let batches = Batches::new(stream);
@@ -91,6 +107,9 @@ impl FlightService for Flight {
         let schema = batches.schema();
         let stream = async_stream::stream! {
             while let Some(batch) = batches.next().await {
+                if let Ok(batch) = &batch {
+                    batches.delivered(DeliveryChannel::Flight, batch.num_rows(), 1);
+                }
                 yield batch.map_err(|error| FlightError::from(Status::internal(error.to_string())));
             }
         };
@@ -105,10 +124,11 @@ impl FlightService for Flight {
         &self,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<SchemaResult>, Status> {
+        let client = query_client(&request);
         let stream = self
             .0
             .pool
-            .execute(query(request.get_ref())?, "flight")
+            .execute(query(request.get_ref())?, "flight", client)
             .await
             .map_err(query_error)?;
         let schema = stream.schema();

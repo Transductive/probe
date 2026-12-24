@@ -428,6 +428,49 @@
         }
       }
     },
+    "/v1/admin/events": {
+      "get": {
+        "tags": ["Admission & health"],
+        "summary": "Subscribe to live query flow",
+        "description": "Server-sent events: snapshot (initial and every 250 ms), activity (state transitions and coalesced batch and delivery progress), and resync (fresh snapshot if a listener falls behind).",
+        "operationId": "adminEvents",
+        "responses": {
+          "200": {
+            "description": "Live SSE stream",
+            "content": {
+              "text/event-stream": { "schema": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
+    "/v1/admin/queries/{id}": {
+      "get": {
+        "tags": ["Admission & health"],
+        "summary": "Inspect a retained query",
+        "description": "Returns query activity, original SQL (up to 64 KiB), and originating client metadata. Client IDs are caller-reported.",
+        "operationId": "queryDetail",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string", "format": "uuid" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Query details",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/QueryDetail" }
+              }
+            }
+          },
+          "404": { "description": "Query no longer retained" }
+        }
+      }
+    },
     "/health": {
       "get": {
         "tags": ["Admission & health"],
@@ -749,7 +792,29 @@
           "queue_ms": { "type": ["integer", "null"] },
           "duration_ms": { "type": ["integer", "null"] },
           "rows": { "type": "integer" },
-          "batches": { "type": "integer" }
+          "batches": { "type": "integer" },
+          "delivered_rows": { "type": "integer" },
+          "delivered_batches": { "type": "integer" },
+          "delivery_channel": {
+            "type": ["string", "null"],
+            "enum": ["http", "graphql", "graphql_subscription", "flight", null]
+          }
+        }
+      },
+      "QueryDetail": {
+        "type": "object",
+        "properties": {
+          "query": { "$ref": "#/components/schemas/QueryActivity" },
+          "sql": { "type": "string" },
+          "sql_truncated": { "type": "boolean" },
+          "client": {
+            "type": "object",
+            "properties": {
+              "remote_addr": { "type": ["string", "null"] },
+              "client_id": { "type": ["string", "null"] },
+              "user_agent": { "type": ["string", "null"] }
+            }
+          }
         }
       },
       "Traffic": {
@@ -767,6 +832,25 @@
             "type": "array",
             "maxItems": 128,
             "items": { "$ref": "#/components/schemas/QueryActivity" }
+          },
+          "active": {
+            "type": "array",
+            "maxItems": 128,
+            "items": { "$ref": "#/components/schemas/QueryActivity" }
+          },
+          "delivery": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "channel": {
+                  "type": "string",
+                  "enum": ["http", "graphql", "graphql_subscription", "flight"]
+                },
+                "rows": { "type": "integer" },
+                "batches": { "type": "integer" }
+              }
+            }
           }
         }
       },

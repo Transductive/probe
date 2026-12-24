@@ -20,6 +20,7 @@ use tower::ServiceExt;
 
 use crate::{
     App,
+    activity::QueryClient,
     catalog::Catalogs,
     engine::{AdmissionConfig, AdmissionRejected, EnginePool, Policy, SaturationPolicy},
     flight::Flight,
@@ -440,12 +441,20 @@ async fn admission_toggle_and_saturation_policies() {
         .await
         .unwrap();
         let first = pool
-            .execute(serde_json::from_value(query("SELECT 1")).unwrap(), "http")
+            .execute(
+                serde_json::from_value(query("SELECT 1")).unwrap(),
+                "http",
+                QueryClient::default(),
+            )
             .await
             .unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            pool.execute(serde_json::from_value(query("SELECT 2")).unwrap(), "http"),
+            pool.execute(
+                serde_json::from_value(query("SELECT 2")).unwrap(),
+                "http",
+                QueryClient::default(),
+            ),
         )
         .await
         .unwrap();
@@ -477,6 +486,7 @@ async fn graphql_subscription_streams_batches_and_rejects_writes() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let mut request = format!("ws://{address}/graphql").into_client_request().unwrap();
         request.headers_mut().insert("sec-websocket-protocol", "graphql-transport-ws".parse().unwrap());
+        request.headers_mut().insert("x-probe-client-id", "subscription-test".parse().unwrap());
         let (mut socket, upgrade) = connect_async(request).await.unwrap();
         assert_eq!(upgrade.headers()["sec-websocket-protocol"], "graphql-transport-ws");
         socket.send(Message::Text(json!({"type":"connection_init"}).to_string().into())).await.unwrap();
@@ -502,6 +512,11 @@ async fn graphql_subscription_streams_batches_and_rejects_writes() {
         }
         assert!(batch_count > 1);
         assert_eq!(row_count, 20000);
+        let admin: Value = serde_json::from_slice(&body(get(&router, "/v1/admin").await).await).unwrap();
+        let id = admin["traffic"]["recent"][0]["id"].as_str().unwrap();
+        let detail: Value = serde_json::from_slice(&body(get(&router, &format!("/v1/admin/queries/{id}")).await).await).unwrap();
+        assert_eq!(detail["client"]["client_id"], "subscription-test");
+        assert_eq!(detail["query"]["delivery_channel"], "graphql_subscription");
 
         socket.send(Message::Text(json!({"id":"write", "type":"subscribe", "payload":{"query":query,"variables":{"sql":"CREATE TABLE forbidden AS SELECT 1"}}}).to_string().into())).await.unwrap();
         let rejected: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
@@ -551,6 +566,139 @@ async fn query_inline_and_read_only() {
         let response = post(&router, "/v1/query", query(sql)).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{sql}");
     }
+}
+
+#[tokio::test]
+async fn live_flow_stream_reports_lifecycle_and_actual_delivery_path() {
+    let app = app(Policy::RoundRobin).await;
+    let router = http::router(app.clone());
+    let response = get(&router, "/v1/admin/events").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    let mut stream = response.into_body().into_data_stream();
+    let initial = stream.next().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&initial).contains("event: snapshot"));
+
+    // A fast inline query still emits every lifecycle transition.
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post("/v1/query")
+                .header("content-type", "application/json")
+                .header("x-probe-client-id", "test-client")
+                .header("user-agent", "probe-test-agent")
+                .extension(axum::extract::ConnectInfo(
+                    "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+                ))
+                .body(Body::from(query("SELECT 42 AS n").to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    body(response).await;
+    // An HTTP-issued cursor can deliver through Flight. Track the consuming
+    // endpoint, not the transport that originally submitted the query.
+    let response = post(
+        &router,
+        "/v1/query",
+        query("SELECT n FROM generate_series(1, 20000) AS t(n)"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    let flight = Flight(app);
+    let ticket = Ticket::new(result["flight_ticket"].as_str().unwrap().to_owned());
+    let response = flight
+        .do_get(tonic::Request::new(ticket))
+        .await
+        .unwrap()
+        .into_inner();
+    let batches: Vec<_> =
+        FlightRecordBatchStream::new_from_flight_data(response.map_err(FlightError::from))
+            .try_collect()
+            .await
+            .unwrap();
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 20000);
+
+    let events = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut events = Vec::new();
+        let mut flight_rows = 0;
+        loop {
+            let chunk = stream.next().await.unwrap().unwrap();
+            let text = String::from_utf8_lossy(&chunk);
+            if !text.contains("event: activity") {
+                continue;
+            }
+            let data = text
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            let event: Value = serde_json::from_str(data).unwrap();
+            if event["kind"] == "delivery" && event["channel"] == "flight" {
+                flight_rows += event["rows"].as_u64().unwrap();
+            }
+            events.push(event);
+            if flight_rows == 20000 {
+                break events;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let first_id = events[0]["query"]["id"].clone();
+    assert!(
+        events
+            .iter()
+            .all(|event| event["query"].get("sql").is_none()
+                && event["query"].get("input").is_none())
+    );
+    let detail: Value = serde_json::from_slice(
+        &body(
+            get(
+                &router,
+                &format!("/v1/admin/queries/{}", first_id.as_str().unwrap()),
+            )
+            .await,
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(detail["sql"], "SELECT 42 AS n");
+    assert_eq!(detail["client"]["client_id"], "test-client");
+    assert_eq!(detail["client"]["user_agent"], "probe-test-agent");
+    assert_eq!(detail["client"]["remote_addr"], "127.0.0.1:12345");
+    assert_eq!(detail["query"]["delivered_rows"], 1);
+    let statuses: Vec<_> = events
+        .iter()
+        .filter(|e| e["kind"] == "state" && e["query"]["id"] == first_id)
+        .map(|e| e["query"]["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(statuses, ["received", "planning", "streaming", "completed"]);
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "delivery" && e["channel"] == "http" && e["rows"] == 1)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "state" && e["query"]["status"] == "awaiting_cursor")
+    );
+    assert!(events.iter().any(|e| e["kind"] == "delivery"
+        && e["channel"] == "flight"
+        && e["query"]["transport"] == "http"));
+    let admin: Value =
+        serde_json::from_slice(&body(get(&router, "/v1/admin").await).await).unwrap();
+    let delivery = admin["traffic"]["delivery"].as_array().unwrap();
+    assert_eq!(
+        delivery.iter().find(|d| d["channel"] == "http").unwrap()["rows"],
+        1
+    );
+    assert_eq!(
+        delivery.iter().find(|d| d["channel"] == "flight").unwrap()["rows"],
+        20000
+    );
 }
 
 #[tokio::test]
@@ -701,13 +849,14 @@ async fn cursor_arrow_override_and_graphql_reads() {
 
 #[tokio::test]
 async fn flight_returns_native_batches() {
-    let service = Flight(app(Policy::RoundRobin).await);
+    let app = app(Policy::RoundRobin).await;
+    let service = Flight(app.clone());
     let descriptor = FlightDescriptor::new_cmd(query("SELECT 42 AS n").to_string());
-    let info = service
-        .get_flight_info(tonic::Request::new(descriptor))
-        .await
-        .unwrap()
-        .into_inner();
+    let mut request = tonic::Request::new(descriptor);
+    request
+        .metadata_mut()
+        .insert("x-probe-client-id", "flight-test".parse().unwrap());
+    let info = service.get_flight_info(request).await.unwrap().into_inner();
     let ticket: Ticket = info.endpoint[0].ticket.clone().unwrap();
     let response = service
         .do_get(tonic::Request::new(ticket))
@@ -721,6 +870,15 @@ async fn flight_returns_native_batches() {
         1
     );
     assert_eq!(batches[0].schema().field(0).name(), "n");
+    let router = http::router(app);
+    let admin: Value =
+        serde_json::from_slice(&body(get(&router, "/v1/admin").await).await).unwrap();
+    let id = admin["traffic"]["recent"][0]["id"].as_str().unwrap();
+    let detail: Value =
+        serde_json::from_slice(&body(get(&router, &format!("/v1/admin/queries/{id}")).await).await)
+            .unwrap();
+    assert_eq!(detail["client"]["client_id"], "flight-test");
+    assert_eq!(detail["query"]["delivery_channel"], "flight");
 }
 
 #[tokio::test]

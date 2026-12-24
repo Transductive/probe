@@ -9,32 +9,26 @@ import {
   ChartNoAxesCombined,
   CheckCircle2,
   CircleAlert,
-  CircleDot,
   Cpu,
   Code2,
   Database,
   ExternalLink,
-  GitBranch,
   Globe,
   Layers3,
   ListFilter,
   Network,
   Play,
-  Server,
   Workflow,
 } from "lucide-react";
-import type { AdminSnapshot, Engine, QueryActivity } from "./types";
+import type { QueryActivity } from "./types";
+import QueryFlow, { activeStatuses, transports } from "./QueryFlow";
+import QueryInspector from "./QueryInspector";
+import { useTelemetry } from "./useTelemetry";
 
 const HttpDocs = lazy(() => import("./HttpDocs"));
 const GraphqlDocs = lazy(() => import("./GraphqlDocs"));
 const CatalogExplorer = lazy(() => import("./CatalogExplorer"));
 const SqlWorkspace = lazy(() => import("./SqlWorkspace"));
-const transports = [
-  { id: "http", title: "HTTP / SQL", icon: Globe },
-  { id: "graphql", title: "GraphQL", icon: Braces },
-  { id: "graphql_subscription", title: "Subscriptions", icon: Activity },
-  { id: "flight", title: "Arrow Flight", icon: ArrowLeftRight },
-];
 const format = new Intl.NumberFormat("en-US");
 const compact = new Intl.NumberFormat("en-US", {
   notation: "compact",
@@ -42,20 +36,6 @@ const compact = new Intl.NumberFormat("en-US", {
 });
 const title = (value: string) =>
   value.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
-const percent = (value: number | null) =>
-  value === null
-    ? "—"
-    : `${(value * 100).toFixed(value < 0.01 && value > 0 ? 1 : 0)}%`;
-const mib = (value: number) =>
-  `${(value / 1048576).toFixed(value < 1048576 ? 1 : 0)} MiB`;
-const activeStatuses = [
-  "received",
-  "queued",
-  "planning",
-  "streaming",
-  "awaiting_cursor",
-];
-
 function useRoute() {
   const [path, setPath] = useState(() => location.hash.slice(1) || "/");
   useEffect(() => {
@@ -64,39 +44,6 @@ function useRoute() {
     return () => window.removeEventListener("hashchange", update);
   }, []);
   return path;
-}
-
-function useSnapshot() {
-  const [snapshot, setSnapshot] = useState<AdminSnapshot>();
-  const [error, setError] = useState("");
-  const [updatedAt, setUpdatedAt] = useState<Date>();
-  useEffect(() => {
-    let timer: number;
-    const controller = new AbortController();
-    async function poll() {
-      try {
-        const response = await fetch("/v1/admin", {
-          signal: controller.signal,
-          cache: "no-store",
-        });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        setSnapshot(await response.json());
-        setUpdatedAt(new Date());
-        setError("");
-      } catch (err) {
-        if (!controller.signal.aborted)
-          setError(err instanceof Error ? err.message : "Connection failed");
-      } finally {
-        if (!controller.signal.aborted) timer = window.setTimeout(poll, 600);
-      }
-    }
-    void poll();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, []);
-  return { snapshot, error, updatedAt };
 }
 
 function NavLink({
@@ -184,107 +131,13 @@ function Sidebar({ path }: { path: string }) {
   );
 }
 
-function Utilization({
-  label,
-  value,
-  threshold,
-  details,
+function QueryRow({
+  query,
+  onInspect,
 }: {
-  label: string;
-  value: number | null;
-  threshold: number;
-  details?: string;
+  query: QueryActivity;
+  onInspect: (id: string) => void;
 }) {
-  return (
-    <div className="utilization">
-      <div className="util-label">
-        <span>{label}</span>
-        <strong>{percent(value)}</strong>
-      </div>
-      <div className="meter">
-        <i
-          className={value !== null && value >= threshold ? "warning" : ""}
-          style={{
-            width: `${Math.max(0, Math.min(100, (value || 0) * 100))}%`,
-          }}
-        />
-        <b style={{ left: `${threshold * 100}%` }} />
-      </div>
-      {details && <small>{details}</small>}
-    </div>
-  );
-}
-
-function EngineCard({
-  engine,
-  snapshot,
-}: {
-  engine: Engine;
-  snapshot: AdminSnapshot;
-}) {
-  const live = engine.active_queries > 0;
-  return (
-    <article
-      className={`engine-card ${live ? "engine-active" : ""} ${engine.saturated ? "engine-saturated" : ""}`}
-    >
-      <div className="engine-top">
-        <div className="engine-icon">
-          <Cpu size={19} />
-        </div>
-        <div>
-          <h3>Engine {String(engine.id + 1).padStart(2, "0")}</h3>
-          <span className="mono small muted">
-            DataFusion · {engine.cpu_threads} workers
-          </span>
-        </div>
-        <span
-          className={`tag ${engine.saturated ? "amber" : live ? "teal" : ""}`}
-        >
-          <i />
-          {engine.saturated ? "Saturated" : live ? "Active" : "Ready"}
-        </span>
-      </div>
-      <div className="engine-meters">
-        <Utilization
-          label="CPU"
-          value={engine.cpu_utilization}
-          threshold={snapshot.admission.cpu_threshold}
-        />
-        <Utilization
-          label="Memory"
-          value={engine.memory_utilization}
-          threshold={snapshot.admission.memory_threshold}
-          details={`${mib(engine.memory_reserved_bytes)} / ${mib(engine.memory_limit_bytes)}`}
-        />
-      </div>
-      <div className="engine-footer">
-        <span>
-          <b>{engine.active_queries}</b> /{" "}
-          {snapshot.admission.concurrency_per_engine} active
-        </span>
-        <span>
-          <b>{format.format(engine.total_queries)}</b> admitted
-        </span>
-      </div>
-      {engine.saturation_reasons.length > 0 && (
-        <div className="saturation-note">
-          Pressure: {engine.saturation_reasons.join(", ")}
-        </div>
-      )}
-    </article>
-  );
-}
-
-function Connector({ active = false }: { active?: boolean }) {
-  return (
-    <div className={`connector ${active ? "flowing" : ""}`} aria-hidden="true">
-      <div />
-      <ArrowRight size={15} />
-    </div>
-  );
-}
-
-function QueryRow({ query }: { query: QueryActivity }) {
   const tone =
     query.status === "completed"
       ? "teal"
@@ -296,9 +149,21 @@ function QueryRow({ query }: { query: QueryActivity }) {
             ? "blue"
             : "";
   return (
-    <tr>
+    <tr
+      onContextMenu={(event) => {
+        event.preventDefault();
+        onInspect(query.id);
+      }}
+    >
       <td>
-        <div className="query-id mono">{query.id.slice(0, 8)}</div>
+        <button
+          type="button"
+          className="query-id mono tree-query-link"
+          onClick={() => onInspect(query.id)}
+          aria-label={`Inspect query ${query.id}`}
+        >
+          {query.id.slice(0, 8)}
+        </button>
         <small>
           {new Date(query.received_at_ms).toLocaleTimeString([], {
             hour12: false,
@@ -344,21 +209,23 @@ function Dashboard({
   snapshot,
   error,
   updatedAt,
-}: {
-  snapshot?: AdminSnapshot;
-  error: string;
-  updatedAt?: Date;
-}) {
+  events,
+  connected,
+}: ReturnType<typeof useTelemetry>) {
   const [transport, setTransport] = useState("all");
   const [running, setRunning] = useState(false);
   const [sampleMessage, setSampleMessage] = useState("");
+  const [inspected, setInspected] = useState<string>();
   async function runSample() {
     setRunning(true);
     setSampleMessage("");
     try {
       const response = await fetch("/v1/query", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "x-probe-client-id": "probe-console",
+        },
         body: JSON.stringify({
           catalog: "local",
           database: "public",
@@ -407,13 +274,6 @@ function Dashboard({
   const recent = traffic.recent.filter(
     (q) => transport === "all" || q.transport === transport,
   );
-  const recentIncoming = traffic.recent.some(
-    (q) => Date.now() - q.received_at_ms < 1500,
-  );
-  const recentOutput = traffic.recent.some(
-    (q) => q.rows > 0 && Date.now() - q.updated_at_ms < 1500,
-  );
-  const queueActive = admission.queued > 0;
   return (
     <div className="page">
       <div className="page-heading">
@@ -498,179 +358,13 @@ function Dashboard({
           <small>{format.format(traffic.batches)} record batches</small>
         </div>
       </section>
-      <section className="flow-panel">
-        <div className="section-toolbar">
-          <div>
-            <h2>
-              <GitBranch size={19} /> Query flow
-            </h2>
-            <div className="muted small">Admission → DataFusion → delivery</div>
-          </div>
-          <span className="live-label">
-            <i className={error ? "offline-dot" : "status-dot"} />
-            {error ? "Stale" : "Live"} ·{" "}
-            {updatedAt?.toLocaleTimeString([], { hour12: false })}
-          </span>
-        </div>
-        <div className="flow-canvas">
-          <div className="flow-grid">
-            <div className="stage ingress">
-              <div className="stage-label">INGRESS</div>
-              <article className="flow-card">
-                <h3>API requests</h3>
-                <div className="ingress-total mono">
-                  {format.format(traffic.submitted)} <small>received</small>
-                </div>
-                {transports.map(({ id, title: label, icon: Icon }) => {
-                  const matching = traffic.recent.filter(
-                    (q) => q.transport === id,
-                  );
-                  const count = matching.filter((q) =>
-                    activeStatuses.includes(q.status),
-                  ).length;
-                  return (
-                    <div className="transport-line" key={id}>
-                      <Icon size={15} />
-                      <span>{label}</span>
-                      <b className={count ? "accent" : "muted"}>{count}</b>
-                    </div>
-                  );
-                })}
-                <div className="card-note">Active recent requests</div>
-              </article>
-            </div>
-            <Connector active={recentIncoming || active > 0 || queueActive} />
-            <div className="stage admission">
-              <div className="stage-label">ADMISSION</div>
-              <article className="flow-card">
-                <div className="card-heading">
-                  <Layers3 size={17} />
-                  <h3>Admission queue</h3>
-                </div>
-                <div className="queue-depth">
-                  {admission.queued}
-                  <small>/{admission.queue_capacity}</small>
-                </div>
-                <div className="meter queue-meter">
-                  <i
-                    style={{
-                      width: `${admission.queue_capacity ? (admission.queued / admission.queue_capacity) * 100 : 0}%`,
-                    }}
-                  />
-                </div>
-                <div
-                  className="queue-slots"
-                  aria-label={`${admission.queued} requests queued`}
-                >
-                  {Array.from({ length: 12 }, (_, index) => (
-                    <i
-                      key={index}
-                      className={
-                        index <
-                        Math.ceil(
-                          (admission.queued /
-                            Math.max(1, admission.queue_capacity)) *
-                            12,
-                        )
-                          ? "filled"
-                          : ""
-                      }
-                    />
-                  ))}
-                </div>
-                <div className="key-value">
-                  <span>Admission</span>
-                  <b className={admission.enabled ? "accent" : ""}>
-                    {admission.enabled ? "Enabled" : "Bypassed"}
-                  </b>
-                </div>
-                <div className="key-value">
-                  <span>Saturation</span>
-                  <b>{title(admission.saturation_policy)}</b>
-                </div>
-                <div className="key-value">
-                  <span>Routing</span>
-                  <b>{title(snapshot.policy)}</b>
-                </div>
-                <div className="key-value">
-                  <span>Rejected</span>
-                  <b>{admission.rejected}</b>
-                </div>
-              </article>
-            </div>
-            <Connector active={active > 0} />
-            <div className="stage workers">
-              <div className="stage-label">EXECUTION</div>
-              <div className="cluster">
-                <div className="cluster-top">
-                  <div>
-                    <Server size={16} />
-                    <b>Local node 01</b>
-                    <span className="tag">Standalone</span>
-                  </div>
-                  <span className="mono small muted">
-                    {snapshot.node_count} node · {engines.length} engines
-                  </span>
-                </div>
-                <div className="engine-grid">
-                  {engines.map((engine) => (
-                    <EngineCard
-                      key={engine.id}
-                      engine={engine}
-                      snapshot={snapshot}
-                    />
-                  ))}
-                </div>
-              </div>
-            </div>
-            <Connector active={recentOutput || active > 0} />
-            <div className="stage output">
-              <div className="stage-label">EGRESS</div>
-              <article className="flow-card">
-                <div className="card-heading">
-                  <Database size={17} />
-                  <h3>Results</h3>
-                </div>
-                <div className="ingress-total mono">
-                  {compact.format(traffic.rows)} <small>rows produced</small>
-                </div>
-                <div className="key-value">
-                  <span>Record batches</span>
-                  <b>{format.format(traffic.batches)}</b>
-                </div>
-                <div className="key-value">
-                  <span>Completed</span>
-                  <b className="accent">{format.format(traffic.completed)}</b>
-                </div>
-                <div className="key-value">
-                  <span>Cursors pending</span>
-                  <b className={snapshot.pending_cursors ? "amber-text" : ""}>
-                    {snapshot.pending_cursors}
-                  </b>
-                </div>
-                <div className="output-formats">
-                  <span>JSON</span>
-                  <span>NDJSON</span>
-                  <span>Arrow IPC</span>
-                  <span>GraphQL</span>
-                  <span>Flight</span>
-                </div>
-              </article>
-            </div>
-          </div>
-        </div>
-        <div className="flow-footer">
-          <span>
-            <CircleDot size={13} /> Engine pressure:{" "}
-            <b>{percent(admission.cpu_threshold)}</b> CPU ·{" "}
-            <b>{percent(admission.memory_threshold)}</b> memory ·{" "}
-            {admission.concurrency_per_engine} active/engine
-          </span>
-          <span>
-            <i className="mini-line" /> Active data path
-          </span>
-        </div>
-      </section>
+      <QueryFlow
+        snapshot={snapshot}
+        events={events}
+        connected={connected}
+        updatedAt={updatedAt}
+        onInspect={setInspected}
+      />
       <section className="activity-panel">
         <div className="section-toolbar">
           <div>
@@ -713,7 +407,11 @@ function Dashboard({
             </thead>
             <tbody>
               {recent.map((query) => (
-                <QueryRow key={query.id} query={query} />
+                <QueryRow
+                  key={query.id}
+                  query={query}
+                  onInspect={setInspected}
+                />
               ))}
             </tbody>
           </table>
@@ -729,6 +427,18 @@ function Dashboard({
           )}
         </div>
       </section>
+      {inspected && (
+        <QueryInspector
+          key={inspected}
+          id={inspected}
+          query={
+            traffic.active?.find((query) => query.id === inspected) ??
+            traffic.recent.find((query) => query.id === inspected)
+          }
+          events={events}
+          onClose={() => setInspected(undefined)}
+        />
+      )}
     </div>
   );
 }
@@ -850,10 +560,10 @@ function FlightDocs() {
 export default function App() {
   const route = useRoute();
   const [path, search] = route.split("?", 2);
-  const telemetry = useSnapshot();
   const doc = path.startsWith("/docs");
   const catalogExplorer = path === "/catalogs";
   const sqlWorkspace = path === "/sql";
+  const telemetry = useTelemetry(!doc && !catalogExplorer && !sqlWorkspace);
   return (
     <div className="app-shell">
       <Sidebar path={path} />
@@ -873,7 +583,7 @@ export default function App() {
             <i className={telemetry.error ? "offline-dot" : "status-dot"} />
             {telemetry.error
               ? "Disconnected"
-              : telemetry.snapshot
+              : telemetry.connected
                 ? "Operational"
                 : "Connecting"}
             <span className="header-divider" />{" "}

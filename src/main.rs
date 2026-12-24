@@ -18,6 +18,7 @@ use opentelemetry_sdk::{Resource, logs::SdkLoggerProvider, metrics::SdkMeterProv
 use tokio::net::TcpListener;
 use tracing_subscriber::{filter::filter_fn, prelude::*};
 
+use activity::QueryClient;
 use catalog::Catalogs;
 use engine::{
     AdmissionConfig, EnginePool, EngineResources, Policy, QueryRequest, SaturationPolicy,
@@ -37,8 +38,9 @@ impl App {
         request: QueryRequest,
         transport: &'static str,
         check_json: bool,
+        client: QueryClient,
     ) -> Result<Preview> {
-        let stream = self.pool.execute(request, transport).await?;
+        let stream = self.pool.execute(request, transport, client).await?;
         Batches::new(stream)
             .preview(self.inline_rows, self.inline_bytes, check_json)
             .await
@@ -168,7 +170,10 @@ async fn main() -> Result<()> {
     let ui_dir = env("PROBE_UI_DIR", "web/dist".to_owned())?;
     let router =
         http::router(app.clone()).fallback_service(tower_http::services::ServeDir::new(ui_dir));
-    let http = axum::serve(listener, router);
+    let http = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    );
     let flight = tonic::transport::Server::builder()
         .add_service(FlightServiceServer::new(flight::Flight(app)))
         .serve(flight_addr);

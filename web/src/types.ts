@@ -22,7 +22,40 @@ export interface QueryActivity {
   duration_ms: number | null;
   rows: number;
   batches: number;
+  delivered_rows: number;
+  delivered_batches: number;
+  delivery_channel: DeliveryChannel | null;
 }
+
+export type DeliveryChannel =
+  "http" | "graphql" | "graphql_subscription" | "flight";
+
+export interface QueryDetail {
+  query: QueryActivity;
+  sql: string;
+  sql_truncated: boolean;
+  client: {
+    remote_addr: string | null;
+    client_id: string | null;
+    user_agent: string | null;
+  };
+}
+
+export type FlowEvent =
+  | { kind: "state"; query: QueryActivity }
+  | { kind: "batch"; query: QueryActivity; rows: number; batches: number }
+  | {
+      kind: "delivery";
+      query: QueryActivity;
+      channel: DeliveryChannel;
+      rows: number;
+      batches: number;
+    };
+
+export type ObservedFlowEvent = FlowEvent & {
+  sequence: number;
+  observedAt: number;
+};
 
 export interface Engine {
   id: number;
@@ -67,5 +100,7 @@ export interface AdminSnapshot {
     rows: number;
     batches: number;
     recent: QueryActivity[];
+    active: QueryActivity[];
+    delivery: { channel: DeliveryChannel; rows: number; batches: number }[];
   };
 }

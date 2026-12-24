@@ -1,14 +1,17 @@
-use std::sync::Arc;
+use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use async_graphql::{EmptyMutation, ErrorExtensions, Object, Schema, SimpleObject, Subscription};
-use async_graphql_axum::GraphQLSubscription;
+use async_graphql_axum::{GraphQLProtocol, GraphQLWebSocket};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Body,
-    extract::{Path, Query, State},
-    http::{StatusCode, header},
-    response::{IntoResponse, Redirect, Response},
+    extract::{ConnectInfo, Path, Query, State, WebSocketUpgrade},
+    http::{HeaderMap, StatusCode, header},
+    response::{
+        IntoResponse, Redirect, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
     routing::{get, post},
 };
 use bytes::Bytes;
@@ -18,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::{
     App,
+    activity::{DeliveryChannel, QueryClient},
     engine::{AdmissionRejected, QueryRequest},
     results::{Batches, Column, Preview, columns, json_rows, ndjson},
 };
@@ -61,12 +65,15 @@ struct ResultEnvelope {
 }
 
 impl ResultEnvelope {
-    async fn inline(mut batches: Batches) -> Result<Self> {
+    async fn inline(mut batches: Batches, channel: DeliveryChannel) -> Result<Self> {
         let columns = columns(&batches.schema());
         let mut rows = Vec::new();
+        let mut batch_count = 0;
         while let Some(batch) = batches.next().await {
             rows.extend(json_rows(&batch?)?.into_iter().map(async_graphql::Json));
+            batch_count += 1;
         }
+        batches.delivered(channel, rows.len(), batch_count);
         Ok(Self {
             columns,
             rows: Some(rows),
@@ -115,6 +122,7 @@ impl ReadQueries {
         sql: String,
     ) -> async_graphql::Result<ResultEnvelope> {
         let app = ctx.data::<Arc<App>>()?;
+        let client = ctx.data_opt::<QueryClient>().cloned().unwrap_or_default();
         let preview = app
             .preview(
                 QueryRequest {
@@ -124,11 +132,14 @@ impl ReadQueries {
                 },
                 "graphql",
                 true,
+                client,
             )
             .await
             .map_err(graphql_query_error)?;
         match preview {
-            Preview::Inline(batches) => ResultEnvelope::inline(batches).await,
+            Preview::Inline(batches) => {
+                ResultEnvelope::inline(batches, DeliveryChannel::Graphql).await
+            }
             Preview::Cursor(batches) => ResultEnvelope::cursor(app, batches, Format::Json),
         }
         .map_err(|err| async_graphql::Error::new(err.to_string()))
@@ -153,14 +164,16 @@ impl ReadSubscriptions {
         sql: String,
     ) -> impl futures::Stream<Item = async_graphql::Result<ResultBatch>> {
         let app = ctx.data::<Arc<App>>().cloned();
+        let client = ctx.data_opt::<QueryClient>().cloned().unwrap_or_default();
         async_stream::try_stream! {
             let app = app?;
-            let mut stream = app.pool.execute(QueryRequest { catalog, database, sql }, "graphql_subscription")
+            let mut stream = app.pool.execute(QueryRequest { catalog, database, sql }, "graphql_subscription", client)
                 .await.map_err(graphql_query_error)?;
             let schema = columns(&stream.schema());
             while let Some(batch) = stream.next().await {
                 let batch = batch.map_err(|err| async_graphql::Error::new(err.to_string()))?;
                 let rows = json_rows(&batch).map_err(|err| async_graphql::Error::new(err.to_string()))?;
+                stream.delivered(DeliveryChannel::GraphqlSubscription, rows.len(), 1);
                 yield ResultBatch { columns: schema.clone(), rows: rows.into_iter().map(async_graphql::Json).collect() };
             }
         }
@@ -171,7 +184,7 @@ pub fn router(app: Arc<App>) -> Router {
     let schema = Schema::build(ReadQueries, EmptyMutation, ReadSubscriptions)
         .data(app.clone())
         .finish();
-    let subscriptions = GraphQLSubscription::new(schema.clone());
+    let subscriptions = schema.clone();
     let schema_sdl = schema.sdl();
     Router::new()
         .merge(crate::catalog_http::router())
@@ -180,6 +193,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/cursors/{id}", get(cursor))
         .route("/v1/engines", get(load))
         .route("/v1/admin", get(admin))
+        .route("/v1/admin/events", get(admin_events))
+        .route("/v1/admin/queries/{id}", get(admin_query))
         .route("/docs", get(|| async { Redirect::temporary("/#/docs") }))
         .route(
             "/docs/schema.graphql",
@@ -192,16 +207,65 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route(
             "/graphql",
-            post(move |Json(request): Json<async_graphql::Request>| {
-                let schema: GraphSchema = schema.clone();
-                async move { Json(schema.execute(request).await) }
-            })
-            .get_service(subscriptions),
+            post(
+                move |peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+                      headers: HeaderMap,
+                      Json(request): Json<async_graphql::Request>| {
+                    let schema: GraphSchema = schema.clone();
+                    async move {
+                        Json(
+                            schema
+                                .execute(request.data(query_client(peer, &headers)))
+                                .await,
+                        )
+                    }
+                },
+            )
+            .get(
+                move |protocol: GraphQLProtocol,
+                      upgrade: WebSocketUpgrade,
+                      peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+                      headers: HeaderMap| {
+                    let schema = subscriptions.clone();
+                    let mut data = async_graphql::Data::default();
+                    data.insert(query_client(peer, &headers));
+                    async move {
+                        upgrade
+                            .protocols(async_graphql::http::ALL_WEBSOCKET_PROTOCOLS)
+                            .on_upgrade(move |socket| {
+                                GraphQLWebSocket::new(socket, schema, protocol)
+                                    .with_data(data)
+                                    .serve()
+                            })
+                    }
+                },
+            ),
         )
         .with_state(app)
 }
 
-async fn submit(State(app): State<Arc<App>>, Json(request): Json<Submission>) -> Response {
+fn query_client(
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+) -> QueryClient {
+    QueryClient::new(
+        peer.map(|Extension(ConnectInfo(address))| address),
+        headers
+            .get("x-probe-client-id")
+            .and_then(|value| value.to_str().ok()),
+        headers
+            .get(header::USER_AGENT)
+            .and_then(|value| value.to_str().ok()),
+    )
+}
+
+async fn submit(
+    State(app): State<Arc<App>>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Json(request): Json<Submission>,
+) -> Response {
+    let client = query_client(peer, &headers);
     if request.stream {
         if matches!(request.response_type, Format::Json) {
             return failure(
@@ -209,7 +273,7 @@ async fn submit(State(app): State<Arc<App>>, Json(request): Json<Submission>) ->
                 anyhow::anyhow!("stream=true requires response_type arrow or ndjson"),
             );
         }
-        return match app.pool.execute(request.query, "http").await {
+        return match app.pool.execute(request.query, "http", client).await {
             Ok(stream) => stream_response(Batches::new(stream), request.response_type),
             Err(error) => query_failure(error),
         };
@@ -219,6 +283,7 @@ async fn submit(State(app): State<Arc<App>>, Json(request): Json<Submission>) ->
             request.query,
             "http",
             !matches!(request.response_type, Format::Arrow),
+            client,
         )
         .await
     {
@@ -227,7 +292,7 @@ async fn submit(State(app): State<Arc<App>>, Json(request): Json<Submission>) ->
     };
     match preview {
         Preview::Inline(batches) => match request.response_type {
-            Format::Json => match ResultEnvelope::inline(batches).await {
+            Format::Json => match ResultEnvelope::inline(batches, DeliveryChannel::Http).await {
                 Ok(result) => Json(result).into_response(),
                 Err(error) => failure(StatusCode::INTERNAL_SERVER_ERROR, error),
             },
@@ -273,11 +338,58 @@ async fn load(State(app): State<Arc<App>>) -> Json<Value> {
 }
 
 async fn admin(State(app): State<Arc<App>>) -> Json<Value> {
-    Json(json!({
+    Json(admin_snapshot(&app))
+}
+
+async fn admin_query(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+    match app.pool.query_detail(&id) {
+        Some(detail) => ([(header::CACHE_CONTROL, "no-store")], Json(detail)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"query activity is no longer available"})),
+        )
+            .into_response(),
+    }
+}
+
+fn admin_snapshot(app: &App) -> Value {
+    json!({
         "node_count": 1, "cluster_mode": "standalone", "policy": app.pool.policy(),
         "engines": app.pool.loads(), "admission": app.pool.admission_load(),
         "traffic": app.pool.activity(), "pending_cursors": app.cursors.pending(),
-    }))
+    })
+}
+
+async fn admin_events(
+    State(app): State<Arc<App>>,
+) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+    // Subscribe before taking the initial snapshot so a query arriving during
+    // connection setup can still be observed by the live event feed.
+    let mut receiver = app.pool.subscribe_activity();
+    let stream = async_stream::stream! {
+        yield Ok(Event::default().event("snapshot").data(admin_snapshot(&app).to_string()));
+        let mut interval = tokio::time::interval(Duration::from_millis(250));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    yield Ok(Event::default().event("snapshot").data(admin_snapshot(&app).to_string()));
+                }
+                event = receiver.recv() => {
+                    match event {
+                        Ok(event) => yield Ok(Event::default().event("activity").json_data(event).expect("serializable activity event")),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            receiver = app.pool.subscribe_activity();
+                            yield Ok(Event::default().event("resync").data(admin_snapshot(&app).to_string()));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    };
+    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 fn failure(status: StatusCode, error: anyhow::Error) -> Response {
@@ -293,7 +405,9 @@ fn stream_response(mut batches: Batches, format: Format) -> Response {
             let mut writer = StreamWriter::try_new(Vec::new(), &schema).map_err(std::io::Error::other)?;
             yield Bytes::from(std::mem::take(writer.get_mut()));
             while let Some(batch) = batches.next().await {
-                writer.write(&batch.map_err(std::io::Error::other)?).map_err(std::io::Error::other)?;
+                let batch = batch.map_err(std::io::Error::other)?;
+                writer.write(&batch).map_err(std::io::Error::other)?;
+                batches.delivered(DeliveryChannel::Http, batch.num_rows(), 1);
                 yield Bytes::from(std::mem::take(writer.get_mut()));
             }
             writer.finish().map_err(std::io::Error::other)?;
@@ -311,7 +425,9 @@ fn stream_response(mut batches: Batches, format: Format) -> Response {
     } else {
         let stream = async_stream::try_stream! {
             while let Some(batch) = batches.next().await {
-                let data = ndjson(&batch.map_err(std::io::Error::other)?).map_err(std::io::Error::other)?;
+                let batch = batch.map_err(std::io::Error::other)?;
+                let data = ndjson(&batch).map_err(std::io::Error::other)?;
+                batches.delivered(DeliveryChannel::Http, batch.num_rows(), 1);
                 if !data.is_empty() { yield Bytes::from(data); }
             }
         };
