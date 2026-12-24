@@ -160,6 +160,8 @@ The stack starts Probe, an OpenTelemetry Collector, Prometheus, Loki, and Grafan
 
 The Compose build includes the React console at [http://localhost:8080](http://localhost:8080). The query flow view polls the read-only `GET /v1/admin` endpoint and shows admission depth, pending cursors, engine resource utilization, query assignment, rows and batches produced, and recent query outcomes. Activity totals reset with the service, and the recent history is capped at 128 queries. Query text and individual result values are excluded from the activity history. The topology reports the current standalone node and its engine pool.
 
+The [catalog explorer](http://localhost:8080/#/catalogs) browses registered catalogs, databases and tables, and provides forms for adding REST and Glue catalogs, creating namespaces, creating Iceberg tables from schema JSON, or registering existing table metadata.
+
 Visit [http://localhost:8080/docs](http://localhost:8080/docs) for the integrated references:
 
 - Swagger UI reads the OpenAPI document at `/docs/openapi.json` and sends HTTP requests to Probe.

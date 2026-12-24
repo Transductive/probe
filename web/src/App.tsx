@@ -26,6 +26,7 @@ import type { AdminSnapshot, Engine, QueryActivity } from "./types";
 
 const HttpDocs = lazy(() => import("./HttpDocs"));
 const GraphqlDocs = lazy(() => import("./GraphqlDocs"));
+const CatalogExplorer = lazy(() => import("./CatalogExplorer"));
 const transports = [
   { id: "http", title: "HTTP / SQL", icon: Globe },
   { id: "graphql", title: "GraphQL", icon: Braces },
@@ -139,6 +140,9 @@ function Sidebar({ path }: { path: string }) {
         <div className="nav-label">Workspace</div>
         <NavLink to="/" path={path} icon={Workflow}>
           Query console
+        </NavLink>
+        <NavLink to="/catalogs" path={path} icon={Database}>
+          Catalog explorer
         </NavLink>
         <div className="nav-label docs-label">API reference</div>
         <NavLink to="/docs" path={path} icon={BookOpen}>
@@ -842,6 +846,7 @@ export default function App() {
   const path = useRoute();
   const telemetry = useSnapshot();
   const doc = path.startsWith("/docs");
+  const catalogExplorer = path === "/catalogs";
   return (
     <div className="app-shell">
       <Sidebar path={path} />
@@ -849,7 +854,11 @@ export default function App() {
         <header className="topbar">
           <span>
             <Workflow size={16} /> Probe <span className="slash">/</span>{" "}
-            {doc ? "API reference" : "Runtime"}
+            {doc
+              ? "API reference"
+              : catalogExplorer
+                ? "Catalog explorer"
+                : "Runtime"}
           </span>
           <div className="header-status">
             <i className={telemetry.error ? "offline-dot" : "status-dot"} />
@@ -863,9 +872,7 @@ export default function App() {
           </div>
         </header>
         <main>
-          <Suspense
-            fallback={<div className="empty-state">Loading reference…</div>}
-          >
+          <Suspense fallback={<div className="empty-state">Loading…</div>}>
             {path === "/docs/http" ? (
               <HttpDocs />
             ) : path === "/docs/graphql" ? (
@@ -874,6 +881,8 @@ export default function App() {
               <FlightDocs />
             ) : doc ? (
               <Docs />
+            ) : catalogExplorer ? (
+              <CatalogExplorer />
             ) : (
               <Dashboard {...telemetry} />
             )}
