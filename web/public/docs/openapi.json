@@ -1,0 +1,386 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Probe HTTP API",
+    "version": "0.1.0",
+    "description": "Read-only SQL queries with streaming NDJSON or Arrow IPC results. One SQL statement per request. A cursor can be claimed once by HTTP or Arrow Flight."
+  },
+  "servers": [{ "url": "/" }],
+  "tags": [{ "name": "Queries" }, { "name": "Admission & health" }],
+  "paths": {
+    "/v1/query": {
+      "post": {
+        "tags": ["Queries"],
+        "summary": "Submit a read-only SQL query",
+        "description": "Small results return inline. Larger results return a cursor that owns the remaining batch iterator. Requests may wait for engine capacity; a saturation rejection returns 429.",
+        "operationId": "submitQuery",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/QueryRequest" },
+              "example": {
+                "catalog": "local",
+                "database": "public",
+                "sql": "SELECT 42 AS answer",
+                "response_type": "json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Inline result",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/InlineResult" }
+              },
+              "application/x-ndjson": {
+                "schema": { "type": "string" },
+                "example": "{\"answer\":42}\n"
+              },
+              "application/vnd.apache.arrow.stream": {
+                "schema": { "type": "string", "format": "binary" }
+              }
+            }
+          },
+          "202": {
+            "description": "Result exceeds the inline threshold",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/CursorResult" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "429": { "$ref": "#/components/responses/ResourceExhausted" },
+          "503": { "$ref": "#/components/responses/Unavailable" },
+          "500": { "$ref": "#/components/responses/Internal" }
+        }
+      }
+    },
+    "/v1/cursors/{id}": {
+      "get": {
+        "tags": ["Queries"],
+        "summary": "Claim a result cursor",
+        "operationId": "claimCursor",
+        "description": "Streams the batches until completion or disconnect. A cursor expires before being claimed, by default after 60 seconds. Either HTTP consumption or Arrow Flight DoGet claims it.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": ["ndjson", "arrow", "json", "jsonnd", "arrow_ipc"],
+              "default": "ndjson"
+            },
+            "description": "JSON and jsonnd are aliases for NDJSON; arrow_ipc is an alias for Arrow IPC."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Streaming result",
+            "content": {
+              "application/x-ndjson": {
+                "schema": { "type": "string" },
+                "example": "{\"n\":1}\n{\"n\":2}\n"
+              },
+              "application/vnd.apache.arrow.stream": {
+                "schema": { "type": "string", "format": "binary" }
+              }
+            }
+          },
+          "404": {
+            "description": "Missing, expired, or consumed cursor",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Error" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/engines": {
+      "get": {
+        "tags": ["Admission & health"],
+        "summary": "Current engine utilization and admission state",
+        "operationId": "engineLoads",
+        "responses": {
+          "200": {
+            "description": "Engine pool state",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/EnginePool" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/admin": {
+      "get": {
+        "tags": ["Admission & health"],
+        "summary": "Live query flow and topology snapshot",
+        "operationId": "adminSnapshot",
+        "responses": {
+          "200": {
+            "description": "Local node, engine pool, traffic totals and bounded recent activity",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AdminSnapshot" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "tags": ["Admission & health"],
+        "summary": "HTTP liveness",
+        "operationId": "health",
+        "responses": { "200": { "description": "Service is listening" } }
+      }
+    }
+  },
+  "components": {
+    "responses": {
+      "BadRequest": {
+        "description": "Invalid or unsupported SQL or catalog",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "ResourceExhausted": {
+        "description": "Engine saturation, queue is full, or admission deadline elapsed",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "Unavailable": {
+        "description": "Cursor capacity reached",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      },
+      "Internal": {
+        "description": "Result serialization failed",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/Error" }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": { "error": { "type": "string" } }
+      },
+      "QueryRequest": {
+        "type": "object",
+        "required": ["catalog", "database", "sql"],
+        "properties": {
+          "catalog": { "type": "string", "example": "local" },
+          "database": { "type": "string", "example": "public" },
+          "sql": { "type": "string", "example": "SELECT 42 AS answer" },
+          "response_type": {
+            "type": "string",
+            "enum": ["json", "ndjson", "arrow", "jsonnd", "arrow_ipc"],
+            "default": "json"
+          }
+        }
+      },
+      "Column": {
+        "type": "object",
+        "required": ["name", "data_type", "nullable"],
+        "properties": {
+          "name": { "type": "string" },
+          "data_type": {
+            "type": "string",
+            "description": "Arrow type display name"
+          },
+          "nullable": { "type": "boolean" }
+        }
+      },
+      "InlineResult": {
+        "type": "object",
+        "required": ["columns", "rows"],
+        "properties": {
+          "columns": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/Column" }
+          },
+          "rows": {
+            "type": "array",
+            "items": { "type": "object", "additionalProperties": true },
+            "description": "SQL-derived JSON rows. Column names and value types are dynamic."
+          }
+        }
+      },
+      "CursorResult": {
+        "type": "object",
+        "required": ["columns", "cursor_url", "flight_ticket"],
+        "properties": {
+          "columns": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/Column" }
+          },
+          "cursor_url": {
+            "type": "string",
+            "example": "/v1/cursors/7a82ea4d-1997-4b29-a503-d4b66808be88?format=ndjson"
+          },
+          "flight_ticket": {
+            "type": "string",
+            "description": "Pass as UTF-8 bytes to Flight DoGet."
+          }
+        }
+      },
+      "EngineLoad": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer" },
+          "active_queries": { "type": "integer" },
+          "total_queries": { "type": "integer" },
+          "memory_reserved_bytes": { "type": "integer" },
+          "memory_limit_bytes": { "type": "integer" },
+          "memory_utilization": {
+            "type": "number",
+            "description": "Fraction of DataFusion memory pool reserved"
+          },
+          "cpu_threads": { "type": "integer" },
+          "cpu_sampled_threads": { "type": "integer" },
+          "cpu_seconds": { "type": "number" },
+          "cpu_utilization": {
+            "type": ["number", "null"],
+            "description": "CPU seconds per elapsed second divided by configured worker count; null before measurement"
+          },
+          "saturation": {
+            "type": "number",
+            "description": "Highest pressure relative to configured thresholds"
+          },
+          "saturated": { "type": "boolean" },
+          "saturation_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": ["concurrency", "cpu", "memory"]
+            }
+          }
+        }
+      },
+      "Admission": {
+        "type": "object",
+        "properties": {
+          "enabled": { "type": "boolean" },
+          "saturation_policy": {
+            "type": "string",
+            "enum": ["queue", "reject", "queue_with_deadline"]
+          },
+          "saturated_engines": { "type": "integer" },
+          "queue_deadline_ms": { "type": "integer" },
+          "queued": { "type": "integer" },
+          "queue_capacity": { "type": "integer" },
+          "concurrency_per_engine": { "type": "integer" },
+          "cpu_threshold": { "type": "number" },
+          "memory_threshold": { "type": "number" },
+          "rejected": { "type": "integer" }
+        }
+      },
+      "EnginePool": {
+        "type": "object",
+        "required": ["policy", "engines", "admission"],
+        "properties": {
+          "policy": { "type": "string", "enum": ["round_robin", "least_used"] },
+          "engines": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/EngineLoad" }
+          },
+          "admission": { "$ref": "#/components/schemas/Admission" }
+        }
+      },
+      "QueryActivity": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "transport": { "type": "string" },
+          "catalog": { "type": "string" },
+          "database": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": [
+              "received",
+              "queued",
+              "planning",
+              "streaming",
+              "awaiting_cursor",
+              "completed",
+              "failed",
+              "cancelled",
+              "rejected"
+            ]
+          },
+          "engine_id": { "type": ["integer", "null"] },
+          "received_at_ms": { "type": "integer" },
+          "updated_at_ms": { "type": "integer" },
+          "queue_ms": { "type": ["integer", "null"] },
+          "duration_ms": { "type": ["integer", "null"] },
+          "rows": { "type": "integer" },
+          "batches": { "type": "integer" }
+        }
+      },
+      "Traffic": {
+        "type": "object",
+        "properties": {
+          "submitted": { "type": "integer" },
+          "admitted": { "type": "integer" },
+          "completed": { "type": "integer" },
+          "failed": { "type": "integer" },
+          "cancelled": { "type": "integer" },
+          "rejected": { "type": "integer" },
+          "rows": { "type": "integer" },
+          "batches": { "type": "integer" },
+          "recent": {
+            "type": "array",
+            "maxItems": 128,
+            "items": { "$ref": "#/components/schemas/QueryActivity" }
+          }
+        }
+      },
+      "AdminSnapshot": {
+        "allOf": [
+          { "$ref": "#/components/schemas/EnginePool" },
+          {
+            "type": "object",
+            "required": [
+              "node_count",
+              "cluster_mode",
+              "traffic",
+              "pending_cursors"
+            ],
+            "properties": {
+              "node_count": { "type": "integer", "const": 1 },
+              "cluster_mode": { "type": "string", "const": "standalone" },
+              "traffic": { "$ref": "#/components/schemas/Traffic" },
+              "pending_cursors": { "type": "integer" }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

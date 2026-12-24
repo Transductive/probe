@@ -27,6 +27,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::{
+    activity::{ActivityLog, ActivitySnapshot, QueryStatus, QueryTrace},
     catalog::{CatalogClients, Catalogs},
     engine_runtime::EngineRuntime,
 };
@@ -273,6 +274,7 @@ struct Lease {
     transport: &'static str,
     rows: u64,
     batches: u64,
+    activity: Option<QueryTrace>,
 }
 
 struct ExecutionReservation {
@@ -292,6 +294,13 @@ impl Drop for ExecutionReservation {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        if let Some(trace) = &mut self.activity {
+            trace.finish(match self.outcome {
+                "success" => QueryStatus::Completed,
+                "error" => QueryStatus::Failed,
+                _ => QueryStatus::Cancelled,
+            });
+        }
         let attrs = [
             self.attributes[0].clone(),
             self.attributes[1].clone(),
@@ -333,6 +342,7 @@ pub struct EnginePool {
     waiting: Arc<Semaphore>,
     admission: AdmissionConfig,
     rejected: AtomicU64,
+    activity: Arc<ActivityLog>,
     _saturation: ObservableGauge<f64>,
     _memory: ObservableGauge<u64>,
     _memory_utilization: ObservableGauge<f64>,
@@ -482,6 +492,7 @@ impl EnginePool {
             waiting: Arc::new(Semaphore::new(admission.queue_capacity)),
             admission,
             rejected: AtomicU64::new(0),
+            activity: Arc::new(ActivityLog::default()),
             _saturation: saturation,
             _memory: memory,
             _memory_utilization: memory_utilization,
@@ -503,6 +514,10 @@ impl EnginePool {
 
     pub fn policy(&self) -> Policy {
         self.policy
+    }
+
+    pub fn activity(&self) -> ActivitySnapshot {
+        self.activity.snapshot()
     }
 
     pub fn admission_load(&self) -> AdmissionLoad {
@@ -541,7 +556,7 @@ impl EnginePool {
         error
     }
 
-    async fn admit(&self, transport: &'static str) -> Result<Lease> {
+    async fn admit(&self, transport: &'static str, trace: Option<&QueryTrace>) -> Result<Lease> {
         if !self.admission.enabled {
             return Ok(self
                 .try_lease(transport)
@@ -568,6 +583,9 @@ impl EnginePool {
                 .try_acquire_owned()
                 .map_err(|_| self.rejected(transport, AdmissionRejected::QueueFull))?;
             self.metrics.queued.add(1, &[]);
+            if let Some(trace) = trace {
+                trace.status(QueryStatus::Queued);
+            }
             let _queued = Queued {
                 _permit: reservation,
                 metrics: &self.metrics,
@@ -635,6 +653,7 @@ impl EnginePool {
             transport,
             rows: 0,
             batches: 0,
+            activity: None,
         })
     }
 
@@ -648,7 +667,22 @@ impl EnginePool {
             "catalog and database are required"
         );
         ensure!(!request.sql.trim().is_empty(), "SQL is required");
-        let mut lease = self.admit(transport).await?;
+        let mut trace = self
+            .activity
+            .begin(transport, &request.catalog, &request.database);
+        let mut lease = match self.admit(transport, Some(&trace)).await {
+            Ok(lease) => lease,
+            Err(error) => {
+                trace.finish(if error.is::<AdmissionRejected>() {
+                    QueryStatus::Rejected
+                } else {
+                    QueryStatus::Failed
+                });
+                return Err(error);
+            }
+        };
+        trace.assign(lease.engine.id);
+        lease.activity = Some(trace);
         let context = lease.engine.context.clone();
         let catalogs = lease.engine.catalogs.clone();
         let reservation = lease.reservation.clone();
@@ -686,6 +720,9 @@ impl EnginePool {
             .planning
             .record(lease.started.elapsed().as_secs_f64(), &lease.attributes);
         lease.outcome = "cancelled";
+        if let Some(trace) = &lease.activity {
+            trace.status(QueryStatus::Streaming);
+        }
         Ok(QueryStream {
             schema,
             batches: batch_receiver,
@@ -748,6 +785,20 @@ impl QueryStream {
         self.schema.clone()
     }
 
+    pub fn mark_cursor(&self, waiting: bool) {
+        if let Some(trace) = self
+            .lease
+            .as_ref()
+            .and_then(|lease| lease.activity.as_ref())
+        {
+            trace.status(if waiting {
+                QueryStatus::AwaitingCursor
+            } else {
+                QueryStatus::Streaming
+            });
+        }
+    }
+
     pub async fn next(&mut self) -> Option<Result<RecordBatch>> {
         if self.lease.is_none() {
             return None;
@@ -769,6 +820,9 @@ impl QueryStream {
                     lease.metrics.batches.add(1, &lease.attributes);
                     lease.rows += batch.num_rows() as u64;
                     lease.batches += 1;
+                    if let Some(trace) = &lease.activity {
+                        trace.batch(batch.num_rows() as u64);
+                    }
                     lease
                         .metrics
                         .bytes
@@ -830,7 +884,7 @@ mod resource_tests {
         assert_eq!(load.memory_reserved_bytes, 600 * 1024);
         assert!(load.saturated);
         assert!(matches!(
-            pool.admit("test")
+            pool.admit("test", None)
                 .await
                 .err()
                 .unwrap()
@@ -838,7 +892,7 @@ mod resource_tests {
             Some(AdmissionRejected::Saturated)
         ));
         drop(reservation);
-        assert!(pool.admit("test").await.is_ok());
+        assert!(pool.admit("test", None).await.is_ok());
     }
 
     #[cfg(any(target_os = "linux", windows))]
@@ -878,7 +932,7 @@ mod resource_tests {
         );
         assert!(hot.saturated);
         assert!(!pool.engines[1].load().saturated);
-        assert_eq!(pool.admit("test").await.unwrap().engine.id, 1);
+        assert_eq!(pool.admit("test", None).await.unwrap().engine.id, 1);
         busy.await.unwrap();
     }
 }

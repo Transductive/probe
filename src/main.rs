@@ -1,3 +1,4 @@
+mod activity;
 mod catalog;
 mod engine;
 mod engine_runtime;
@@ -163,7 +164,10 @@ async fn main() -> Result<()> {
         .await
         .context("bind HTTP listener")?;
     tracing::info!(%http_addr, %flight_addr, "Probe listening");
-    let http = axum::serve(listener, http::router(app.clone()));
+    let ui_dir = env("PROBE_UI_DIR", "web/dist".to_owned())?;
+    let router =
+        http::router(app.clone()).fallback_service(tower_http::services::ServeDir::new(ui_dir));
+    let http = axum::serve(listener, router);
     let flight = tonic::transport::Server::builder()
         .add_service(FlightServiceServer::new(flight::Flight(app)))
         .serve(flight_addr);

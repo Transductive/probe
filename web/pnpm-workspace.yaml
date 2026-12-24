@@ -1,0 +1,9 @@
+allowBuilds:
+  '@scarf/scarf': false
+  '@tree-sitter-grammars/tree-sitter-yaml': false
+  core-js-pure: false
+  esbuild: true
+  tree-sitter: false
+  tree-sitter-json: false
+overrides:
+  monaco-editor: 0.57.0

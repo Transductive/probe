@@ -1,0 +1,1399 @@
+<!DOCTYPE html>
+
+<html>
+  <head>
+    <title>Protocol Documentation</title>
+    <meta charset="UTF-8">
+    <link rel="stylesheet" type="text/css" href="https://fonts.googleapis.com/css?family=Ubuntu:400,700,400italic"/>
+    <style>
+      body {
+        width: 60em;
+        margin: 1em auto;
+        color: #222;
+        font-family: "Ubuntu", sans-serif;
+        padding-bottom: 4em;
+      }
+
+      h1 {
+        font-weight: normal;
+        border-bottom: 1px solid #aaa;
+        padding-bottom: 0.5ex;
+      }
+
+      h2 {
+        border-bottom: 1px solid #aaa;
+        padding-bottom: 0.5ex;
+        margin: 1.5em 0;
+      }
+
+      h3 {
+        font-weight: normal;
+        border-bottom: 1px solid #aaa;
+        padding-bottom: 0.5ex;
+      }
+
+      a {
+        text-decoration: none;
+        color: #567e25;
+      }
+
+      table {
+        width: 100%;
+        font-size: 80%;
+        border-collapse: collapse;
+      }
+
+      thead {
+        font-weight: 700;
+        background-color: #dcdcdc;
+      }
+
+      tbody tr:nth-child(even) {
+        background-color: #fbfbfb;
+      }
+
+      td {
+        border: 1px solid #ccc;
+        padding: 0.5ex 2ex;
+      }
+
+      td p {
+        text-indent: 1em;
+        margin: 0;
+      }
+
+      td p:nth-child(1) {
+        text-indent: 0;  
+      }
+
+       
+      .field-table td:nth-child(1) {  
+        width: 10em;
+      }
+      .field-table td:nth-child(2) {  
+        width: 10em;
+      }
+      .field-table td:nth-child(3) {  
+        width: 6em;
+      }
+      .field-table td:nth-child(4) {  
+        width: auto;
+      }
+
+       
+      .extension-table td:nth-child(1) {  
+        width: 10em;
+      }
+      .extension-table td:nth-child(2) {  
+        width: 10em;
+      }
+      .extension-table td:nth-child(3) {  
+        width: 10em;
+      }
+      .extension-table td:nth-child(4) {  
+        width: 5em;
+      }
+      .extension-table td:nth-child(5) {  
+        width: auto;
+      }
+
+       
+      .enum-table td:nth-child(1) {  
+        width: 10em;
+      }
+      .enum-table td:nth-child(2) {  
+        width: 10em;
+      }
+      .enum-table td:nth-child(3) {  
+        width: auto;
+      }
+
+       
+      .scalar-value-types-table tr {
+        height: 3em;
+      }
+
+       
+      #toc-container ul {
+        list-style-type: none;
+        padding-left: 1em;
+        line-height: 180%;
+        margin: 0;
+      }
+      #toc > li > a {
+        font-weight: bold;
+      }
+
+       
+      .file-heading {
+        width: 100%;
+        display: table;
+        border-bottom: 1px solid #aaa;
+        margin: 4em 0 1.5em 0;
+      }
+      .file-heading h2 {
+        border: none;
+        display: table-cell;
+      }
+      .file-heading a {
+        text-align: right;
+        display: table-cell;
+      }
+
+       
+      .badge {
+        width: 1.6em;
+        height: 1.6em;
+        display: inline-block;
+
+        line-height: 1.6em;
+        text-align: center;
+        font-weight: bold;
+        font-size: 60%;
+
+        color: #89ba48;
+        background-color: #dff0c8;
+
+        margin: 0.5ex 1em 0.5ex -1em;
+        border: 1px solid #fbfbfb;
+        border-radius: 1ex;
+      }
+    </style>
+
+    
+    <link rel="stylesheet" type="text/css" href="stylesheet.css"/>
+  </head>
+
+  <body>
+
+    <h1 id="title">Protocol Documentation</h1>
+
+    <h2>Table of Contents</h2>
+
+    <div id="toc-container">
+      <ul id="toc">
+        
+          
+          <li>
+            <a href="#Flight.proto">Flight.proto</a>
+            <ul>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.Action"><span class="badge">M</span>Action</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.ActionType"><span class="badge">M</span>ActionType</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.BasicAuth"><span class="badge">M</span>BasicAuth</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.CancelFlightInfoRequest"><span class="badge">M</span>CancelFlightInfoRequest</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.CancelFlightInfoResult"><span class="badge">M</span>CancelFlightInfoResult</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.Criteria"><span class="badge">M</span>Criteria</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.Empty"><span class="badge">M</span>Empty</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.FlightData"><span class="badge">M</span>FlightData</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.FlightDescriptor"><span class="badge">M</span>FlightDescriptor</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.FlightEndpoint"><span class="badge">M</span>FlightEndpoint</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.FlightInfo"><span class="badge">M</span>FlightInfo</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.HandshakeRequest"><span class="badge">M</span>HandshakeRequest</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.HandshakeResponse"><span class="badge">M</span>HandshakeResponse</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.Location"><span class="badge">M</span>Location</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.PollInfo"><span class="badge">M</span>PollInfo</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.PutResult"><span class="badge">M</span>PutResult</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.RenewFlightEndpointRequest"><span class="badge">M</span>RenewFlightEndpointRequest</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.Result"><span class="badge">M</span>Result</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.SchemaResult"><span class="badge">M</span>SchemaResult</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.Ticket"><span class="badge">M</span>Ticket</a>
+                </li>
+              
+              
+                <li>
+                  <a href="#arrow.flight.protocol.CancelStatus"><span class="badge">E</span>CancelStatus</a>
+                </li>
+              
+                <li>
+                  <a href="#arrow.flight.protocol.FlightDescriptor.DescriptorType"><span class="badge">E</span>FlightDescriptor.DescriptorType</a>
+                </li>
+              
+              
+              
+                <li>
+                  <a href="#arrow.flight.protocol.FlightService"><span class="badge">S</span>FlightService</a>
+                </li>
+              
+            </ul>
+          </li>
+        
+        <li><a href="#scalar-value-types">Scalar Value Types</a></li>
+      </ul>
+    </div>
+
+    
+      
+      <div class="file-heading">
+        <h2 id="Flight.proto">Flight.proto</h2><a href="#title">Top</a>
+      </div>
+      <p></p>
+
+      
+        <h3 id="arrow.flight.protocol.Action">Action</h3>
+        <p>An opaque action specific for the service.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>type</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+                <tr>
+                  <td>body</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="arrow.flight.protocol.ActionType">ActionType</h3>
+        <p>Describes an available action, including both the name used for execution</p><p>along with a short description of the purpose of the action.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>type</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+                <tr>
+                  <td>description</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="arrow.flight.protocol.BasicAuth">BasicAuth</h3>
+        <p>A message for doing simple auth.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>username</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+                <tr>
+                  <td>password</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="arrow.flight.protocol.CancelFlightInfoRequest">CancelFlightInfoRequest</h3>
+        <p>The request of the CancelFlightInfo action.</p><p>The request should be stored in Action.body.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>info</td>
+                  <td><a href="#arrow.flight.protocol.FlightInfo">FlightInfo</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="arrow.flight.protocol.CancelFlightInfoResult">CancelFlightInfoResult</h3>
+        <p>The result of the CancelFlightInfo action.</p><p>The result should be stored in Result.body.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>status</td>
+                  <td><a href="#arrow.flight.protocol.CancelStatus">CancelStatus</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="arrow.flight.protocol.Criteria">Criteria</h3>
+        <p>A service specific expression that can be used to return a limited set</p><p>of available Arrow Flight streams.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>expression</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="arrow.flight.protocol.Empty">Empty</h3>
+        <p></p>
+
+        
+
+        
+      
+        <h3 id="arrow.flight.protocol.FlightData">FlightData</h3>
+        <p>A batch of Arrow data as part of a stream of batches.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>flight_descriptor</td>
+                  <td><a href="#arrow.flight.protocol.FlightDescriptor">FlightDescriptor</a></td>
+                  <td></td>
+                  <td><p>The descriptor of the data. This is only relevant when a client is
+starting a new DoPut stream. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>data_header</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p>Header for message data as described in Message.fbs::Message. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>app_metadata</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p>Application-defined metadata. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>data_body</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p>The actual batch of Arrow data. Preferably handled with minimal-copies
+coming last in the definition to help with sidecar patterns (it is
+expected that some implementations will fetch this field off the wire
+with specialized code to avoid extra memory copies). </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="arrow.flight.protocol.FlightDescriptor">FlightDescriptor</h3>
+        <p>The name or tag for a Flight. May be used as a way to retrieve or generate</p><p>a flight or be used to expose a set of previously defined flights.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>type</td>
+                  <td><a href="#arrow.flight.protocol.FlightDescriptor.DescriptorType">FlightDescriptor.DescriptorType</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+                <tr>
+                  <td>cmd</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p>Opaque value used to express a command. Should only be defined when
+type = CMD. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>path</td>
+                  <td><a href="#string">string</a></td>
+                  <td>repeated</td>
+                  <td><p>List of strings identifying a particular dataset. Should only be defined
+when type = PATH. </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="arrow.flight.protocol.FlightEndpoint">FlightEndpoint</h3>
+        <p>A particular stream or split associated with a flight.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>ticket</td>
+                  <td><a href="#arrow.flight.protocol.Ticket">Ticket</a></td>
+                  <td></td>
+                  <td><p>Token used to retrieve this stream. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>location</td>
+                  <td><a href="#arrow.flight.protocol.Location">Location</a></td>
+                  <td>repeated</td>
+                  <td><p>A list of URIs where this ticket can be redeemed via DoGet().
+
+If the list is empty, the expectation is that the ticket can only
+be redeemed on the current service where the ticket was
+generated.
+
+If the list is not empty, the expectation is that the ticket can
+be redeemed at any of the locations, and that the data returned
+will be equivalent. In this case, the ticket may only be redeemed
+at one of the given locations, and not (necessarily) on the
+current service.
+
+In other words, an application can use multiple locations to
+represent redundant and/or load balanced services. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>expiration_time</td>
+                  <td><a href="#google.protobuf.Timestamp">google.protobuf.Timestamp</a></td>
+                  <td></td>
+                  <td><p>Expiration time of this stream. If present, clients may assume
+they can retry DoGet requests. Otherwise, it is
+application-defined whether DoGet requests may be retried. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>app_metadata</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p>Application-defined metadata.
+
+There is no inherent or required relationship between this
+and the app_metadata fields in the FlightInfo or resulting
+FlightData messages. Since this metadata is application-defined,
+a given application could define there to be a relationship,
+but there is none required by the spec. </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="arrow.flight.protocol.FlightInfo">FlightInfo</h3>
+        <p>The access coordinates for retrieval of a dataset. With a FlightInfo, a</p><p>consumer is able to determine how to retrieve a dataset.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>schema</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p>The schema of the dataset in its IPC form:
+  4 bytes - an optional IPC_CONTINUATION_TOKEN prefix
+  4 bytes - the byte length of the payload
+  a flatbuffer Message whose header is the Schema </p></td>
+                </tr>
+              
+                <tr>
+                  <td>flight_descriptor</td>
+                  <td><a href="#arrow.flight.protocol.FlightDescriptor">FlightDescriptor</a></td>
+                  <td></td>
+                  <td><p>The descriptor associated with this info. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>endpoint</td>
+                  <td><a href="#arrow.flight.protocol.FlightEndpoint">FlightEndpoint</a></td>
+                  <td>repeated</td>
+                  <td><p>A list of endpoints associated with the flight. To consume the
+whole flight, all endpoints (and hence all Tickets) must be
+consumed. Endpoints can be consumed in any order.
+
+In other words, an application can use multiple endpoints to
+represent partitioned data.
+
+If the returned data has an ordering, an application can use
+&#34;FlightInfo.ordered = true&#34; or should return the all data in a
+single endpoint. Otherwise, there is no ordering defined on
+endpoints or the data within.
+
+A client can read ordered data by reading data from returned
+endpoints, in order, from front to back.
+
+Note that a client may ignore &#34;FlightInfo.ordered = true&#34;. If an
+ordering is important for an application, an application must
+choose one of them:
+
+* An application requires that all clients must read data in
+  returned endpoints order.
+* An application must return the all data in a single endpoint. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>total_records</td>
+                  <td><a href="#int64">int64</a></td>
+                  <td></td>
+                  <td><p>Set these to -1 if unknown. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>total_bytes</td>
+                  <td><a href="#int64">int64</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+                <tr>
+                  <td>ordered</td>
+                  <td><a href="#bool">bool</a></td>
+                  <td></td>
+                  <td><p>FlightEndpoints are in the same order as the data. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>app_metadata</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p>Application-defined metadata.
+
+There is no inherent or required relationship between this
+and the app_metadata fields in the FlightEndpoints or resulting
+FlightData messages. Since this metadata is application-defined,
+a given application could define there to be a relationship,
+but there is none required by the spec. </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="arrow.flight.protocol.HandshakeRequest">HandshakeRequest</h3>
+        <p>The request that a client provides to a server on handshake.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>protocol_version</td>
+                  <td><a href="#uint64">uint64</a></td>
+                  <td></td>
+                  <td><p>A defined protocol version </p></td>
+                </tr>
+              
+                <tr>
+                  <td>payload</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p>Arbitrary auth/handshake info. </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="arrow.flight.protocol.HandshakeResponse">HandshakeResponse</h3>
+        <p></p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>protocol_version</td>
+                  <td><a href="#uint64">uint64</a></td>
+                  <td></td>
+                  <td><p>A defined protocol version </p></td>
+                </tr>
+              
+                <tr>
+                  <td>payload</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p>Arbitrary auth/handshake info. </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="arrow.flight.protocol.Location">Location</h3>
+        <p>A location where a Flight service will accept retrieval of a particular</p><p>stream given a ticket.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>uri</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="arrow.flight.protocol.PollInfo">PollInfo</h3>
+        <p>The information to process a long-running query.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>info</td>
+                  <td><a href="#arrow.flight.protocol.FlightInfo">FlightInfo</a></td>
+                  <td></td>
+                  <td><p>The currently available results.
+
+If &#34;flight_descriptor&#34; is not specified, the query is complete
+and &#34;info&#34; specifies all results. Otherwise, &#34;info&#34; contains
+partial query results.
+
+Note that each PollInfo response contains a complete
+FlightInfo (not just the delta between the previous and current
+FlightInfo).
+
+Subsequent PollInfo responses may only append new endpoints to
+info.
+
+Clients can begin fetching results via DoGet(Ticket) with the
+ticket in the info before the query is
+completed. FlightInfo.ordered is also valid. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>flight_descriptor</td>
+                  <td><a href="#arrow.flight.protocol.FlightDescriptor">FlightDescriptor</a></td>
+                  <td></td>
+                  <td><p>The descriptor the client should use on the next try.
+If unset, the query is complete. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>progress</td>
+                  <td><a href="#double">double</a></td>
+                  <td>optional</td>
+                  <td><p>Query progress. If known, must be in [0.0, 1.0] but need not be
+monotonic or nondecreasing. If unknown, do not set. </p></td>
+                </tr>
+              
+                <tr>
+                  <td>expiration_time</td>
+                  <td><a href="#google.protobuf.Timestamp">google.protobuf.Timestamp</a></td>
+                  <td></td>
+                  <td><p>Expiration time for this request. After this passes, the server
+might not accept the retry descriptor anymore (and the query may
+be cancelled). This may be updated on a call to PollFlightInfo. </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="arrow.flight.protocol.PutResult">PutResult</h3>
+        <p>The response message associated with the submission of a DoPut.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>app_metadata</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="arrow.flight.protocol.RenewFlightEndpointRequest">RenewFlightEndpointRequest</h3>
+        <p>The request of the RenewFlightEndpoint action.</p><p>The request should be stored in Action.body.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>endpoint</td>
+                  <td><a href="#arrow.flight.protocol.FlightEndpoint">FlightEndpoint</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="arrow.flight.protocol.Result">Result</h3>
+        <p>An opaque result returned after executing an action.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>body</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="arrow.flight.protocol.SchemaResult">SchemaResult</h3>
+        <p>Wrap the result of a getSchema call</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>schema</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p>The schema of the dataset in its IPC form:
+  4 bytes - an optional IPC_CONTINUATION_TOKEN prefix
+  4 bytes - the byte length of the payload
+  a flatbuffer Message whose header is the Schema </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+        <h3 id="arrow.flight.protocol.Ticket">Ticket</h3>
+        <p>An opaque identifier that the service can use to retrieve a particular</p><p>portion of a stream.</p><p>Tickets are meant to be single use. It is an error/application-defined</p><p>behavior to reuse a ticket.</p>
+
+        
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+              
+                <tr>
+                  <td>ticket</td>
+                  <td><a href="#bytes">bytes</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+              
+            </tbody>
+          </table>
+
+          
+
+        
+      
+
+      
+        <h3 id="arrow.flight.protocol.CancelStatus">CancelStatus</h3>
+        <p>The result of a cancel operation.</p><p>This is used by CancelFlightInfoResult.status.</p>
+        <table class="enum-table">
+          <thead>
+            <tr><td>Name</td><td>Number</td><td>Description</td></tr>
+          </thead>
+          <tbody>
+            
+              <tr>
+                <td>CANCEL_STATUS_UNSPECIFIED</td>
+                <td>0</td>
+                <td><p>The cancellation status is unknown. Servers should avoid using
+this value (send a NOT_FOUND error if the requested query is
+not known). Clients can retry the request.</p></td>
+              </tr>
+            
+              <tr>
+                <td>CANCEL_STATUS_CANCELLED</td>
+                <td>1</td>
+                <td><p>The cancellation request is complete. Subsequent requests with
+the same payload may return CANCELLED or a NOT_FOUND error.</p></td>
+              </tr>
+            
+              <tr>
+                <td>CANCEL_STATUS_CANCELLING</td>
+                <td>2</td>
+                <td><p>The cancellation request is in progress. The client may retry
+the cancellation request.</p></td>
+              </tr>
+            
+              <tr>
+                <td>CANCEL_STATUS_NOT_CANCELLABLE</td>
+                <td>3</td>
+                <td><p>The query is not cancellable. The client should not retry the
+cancellation request.</p></td>
+              </tr>
+            
+          </tbody>
+        </table>
+      
+        <h3 id="arrow.flight.protocol.FlightDescriptor.DescriptorType">FlightDescriptor.DescriptorType</h3>
+        <p>Describes what type of descriptor is defined.</p>
+        <table class="enum-table">
+          <thead>
+            <tr><td>Name</td><td>Number</td><td>Description</td></tr>
+          </thead>
+          <tbody>
+            
+              <tr>
+                <td>UNKNOWN</td>
+                <td>0</td>
+                <td><p>Protobuf pattern, not used.</p></td>
+              </tr>
+            
+              <tr>
+                <td>PATH</td>
+                <td>1</td>
+                <td><p>A named path that identifies a dataset. A path is composed of a string
+or list of strings describing a particular dataset. This is conceptually
+ similar to a path inside a filesystem.</p></td>
+              </tr>
+            
+              <tr>
+                <td>CMD</td>
+                <td>2</td>
+                <td><p>An opaque command to generate a dataset.</p></td>
+              </tr>
+            
+          </tbody>
+        </table>
+      
+
+      
+
+      
+        <h3 id="arrow.flight.protocol.FlightService">FlightService</h3>
+        <p>A flight service is an endpoint for retrieving or storing Arrow data. A</p><p>flight service can expose one or more predefined endpoints that can be</p><p>accessed using the Arrow Flight Protocol. Additionally, a flight service</p><p>can expose a set of actions that are available.</p>
+        <table class="enum-table">
+          <thead>
+            <tr><td>Method Name</td><td>Request Type</td><td>Response Type</td><td>Description</td></tr>
+          </thead>
+          <tbody>
+            
+              <tr>
+                <td>Handshake</td>
+                <td><a href="#arrow.flight.protocol.HandshakeRequest">HandshakeRequest</a> stream</td>
+                <td><a href="#arrow.flight.protocol.HandshakeResponse">HandshakeResponse</a> stream</td>
+                <td><p>Handshake between client and server. Depending on the server, the
+handshake may be required to determine the token that should be used for
+future operations. Both request and response are streams to allow multiple
+round-trips depending on auth mechanism.</p></td>
+              </tr>
+            
+              <tr>
+                <td>ListFlights</td>
+                <td><a href="#arrow.flight.protocol.Criteria">Criteria</a></td>
+                <td><a href="#arrow.flight.protocol.FlightInfo">FlightInfo</a> stream</td>
+                <td><p>Get a list of available streams given a particular criteria. Most flight
+services will expose one or more streams that are readily available for
+retrieval. This api allows listing the streams available for
+consumption. A user can also provide a criteria. The criteria can limit
+the subset of streams that can be listed via this interface. Each flight
+service allows its own definition of how to consume criteria.</p></td>
+              </tr>
+            
+              <tr>
+                <td>GetFlightInfo</td>
+                <td><a href="#arrow.flight.protocol.FlightDescriptor">FlightDescriptor</a></td>
+                <td><a href="#arrow.flight.protocol.FlightInfo">FlightInfo</a></td>
+                <td><p>For a given FlightDescriptor, get information about how the flight can be
+consumed. This is a useful interface if the consumer of the interface
+already can identify the specific flight to consume. This interface can
+also allow a consumer to generate a flight stream through a specified
+descriptor. For example, a flight descriptor might be something that
+includes a SQL statement or a Pickled Python operation that will be
+executed. In those cases, the descriptor will not be previously available
+within the list of available streams provided by ListFlights but will be
+available for consumption for the duration defined by the specific flight
+service.</p></td>
+              </tr>
+            
+              <tr>
+                <td>PollFlightInfo</td>
+                <td><a href="#arrow.flight.protocol.FlightDescriptor">FlightDescriptor</a></td>
+                <td><a href="#arrow.flight.protocol.PollInfo">PollInfo</a></td>
+                <td><p>For a given FlightDescriptor, start a query and get information
+to poll its execution status. This is a useful interface if the
+query may be a long-running query. The first PollFlightInfo call
+should return as quickly as possible. (GetFlightInfo doesn&#39;t
+return until the query is complete.)
+
+A client can consume any available results before
+the query is completed. See PollInfo.info for details.
+
+A client can poll the updated query status by calling
+PollFlightInfo() with PollInfo.flight_descriptor. A server
+should not respond until the result would be different from last
+time. That way, the client can &#34;long poll&#34; for updates
+without constantly making requests. Clients can set a short timeout
+to avoid blocking calls if desired.
+
+A client can&#39;t use PollInfo.flight_descriptor after
+PollInfo.expiration_time passes. A server might not accept the
+retry descriptor anymore and the query may be cancelled.
+
+A client may use the CancelFlightInfo action with
+PollInfo.info to cancel the running query.</p></td>
+              </tr>
+            
+              <tr>
+                <td>GetSchema</td>
+                <td><a href="#arrow.flight.protocol.FlightDescriptor">FlightDescriptor</a></td>
+                <td><a href="#arrow.flight.protocol.SchemaResult">SchemaResult</a></td>
+                <td><p>For a given FlightDescriptor, get the Schema as described in Schema.fbs::Schema
+This is used when a consumer needs the Schema of flight stream. Similar to
+GetFlightInfo this interface may generate a new flight that was not previously
+available in ListFlights.</p></td>
+              </tr>
+            
+              <tr>
+                <td>DoGet</td>
+                <td><a href="#arrow.flight.protocol.Ticket">Ticket</a></td>
+                <td><a href="#arrow.flight.protocol.FlightData">FlightData</a> stream</td>
+                <td><p>Retrieve a single stream associated with a particular descriptor
+associated with the referenced ticket. A Flight can be composed of one or
+more streams where each stream can be retrieved using a separate opaque
+ticket that the flight service uses for managing a collection of streams.</p></td>
+              </tr>
+            
+              <tr>
+                <td>DoPut</td>
+                <td><a href="#arrow.flight.protocol.FlightData">FlightData</a> stream</td>
+                <td><a href="#arrow.flight.protocol.PutResult">PutResult</a> stream</td>
+                <td><p>Push a stream to the flight service associated with a particular
+flight stream. This allows a client of a flight service to upload a stream
+of data. Depending on the particular flight service, a client consumer
+could be allowed to upload a single stream per descriptor or an unlimited
+number. In the latter, the service might implement a &#39;seal&#39; action that
+can be applied to a descriptor once all streams are uploaded.</p></td>
+              </tr>
+            
+              <tr>
+                <td>DoExchange</td>
+                <td><a href="#arrow.flight.protocol.FlightData">FlightData</a> stream</td>
+                <td><a href="#arrow.flight.protocol.FlightData">FlightData</a> stream</td>
+                <td><p>Open a bidirectional data channel for a given descriptor. This
+allows clients to send and receive arbitrary Arrow data and
+application-specific metadata in a single logical stream. In
+contrast to DoGet/DoPut, this is more suited for clients
+offloading computation (rather than storage) to a Flight service.</p></td>
+              </tr>
+            
+              <tr>
+                <td>DoAction</td>
+                <td><a href="#arrow.flight.protocol.Action">Action</a></td>
+                <td><a href="#arrow.flight.protocol.Result">Result</a> stream</td>
+                <td><p>Flight services can support an arbitrary number of simple actions in
+addition to the possible ListFlights, GetFlightInfo, DoGet, DoPut
+operations that are potentially available. DoAction allows a flight client
+to do a specific action against a flight service. An action includes
+opaque request and response objects that are specific to the type action
+being undertaken.</p></td>
+              </tr>
+            
+              <tr>
+                <td>ListActions</td>
+                <td><a href="#arrow.flight.protocol.Empty">Empty</a></td>
+                <td><a href="#arrow.flight.protocol.ActionType">ActionType</a> stream</td>
+                <td><p>A flight service exposes all of the available action types that it has
+along with descriptions. This allows different flight consumers to
+understand the capabilities of the flight service.</p></td>
+              </tr>
+            
+          </tbody>
+        </table>
+
+        
+    
+
+    <h2 id="scalar-value-types">Scalar Value Types</h2>
+    <table class="scalar-value-types-table">
+      <thead>
+        <tr><td>.proto Type</td><td>Notes</td><td>C++</td><td>Java</td><td>Python</td><td>Go</td><td>C#</td><td>PHP</td><td>Ruby</td></tr>
+      </thead>
+      <tbody>
+        
+          <tr id="double">
+            <td>double</td>
+            <td></td>
+            <td>double</td>
+            <td>double</td>
+            <td>float</td>
+            <td>float64</td>
+            <td>double</td>
+            <td>float</td>
+            <td>Float</td>
+          </tr>
+        
+          <tr id="float">
+            <td>float</td>
+            <td></td>
+            <td>float</td>
+            <td>float</td>
+            <td>float</td>
+            <td>float32</td>
+            <td>float</td>
+            <td>float</td>
+            <td>Float</td>
+          </tr>
+        
+          <tr id="int32">
+            <td>int32</td>
+            <td>Uses variable-length encoding. Inefficient for encoding negative numbers – if your field is likely to have negative values, use sint32 instead.</td>
+            <td>int32</td>
+            <td>int</td>
+            <td>int</td>
+            <td>int32</td>
+            <td>int</td>
+            <td>integer</td>
+            <td>Bignum or Fixnum (as required)</td>
+          </tr>
+        
+          <tr id="int64">
+            <td>int64</td>
+            <td>Uses variable-length encoding. Inefficient for encoding negative numbers – if your field is likely to have negative values, use sint64 instead.</td>
+            <td>int64</td>
+            <td>long</td>
+            <td>int/long</td>
+            <td>int64</td>
+            <td>long</td>
+            <td>integer/string</td>
+            <td>Bignum</td>
+          </tr>
+        
+          <tr id="uint32">
+            <td>uint32</td>
+            <td>Uses variable-length encoding.</td>
+            <td>uint32</td>
+            <td>int</td>
+            <td>int/long</td>
+            <td>uint32</td>
+            <td>uint</td>
+            <td>integer</td>
+            <td>Bignum or Fixnum (as required)</td>
+          </tr>
+        
+          <tr id="uint64">
+            <td>uint64</td>
+            <td>Uses variable-length encoding.</td>
+            <td>uint64</td>
+            <td>long</td>
+            <td>int/long</td>
+            <td>uint64</td>
+            <td>ulong</td>
+            <td>integer/string</td>
+            <td>Bignum or Fixnum (as required)</td>
+          </tr>
+        
+          <tr id="sint32">
+            <td>sint32</td>
+            <td>Uses variable-length encoding. Signed int value. These more efficiently encode negative numbers than regular int32s.</td>
+            <td>int32</td>
+            <td>int</td>
+            <td>int</td>
+            <td>int32</td>
+            <td>int</td>
+            <td>integer</td>
+            <td>Bignum or Fixnum (as required)</td>
+          </tr>
+        
+          <tr id="sint64">
+            <td>sint64</td>
+            <td>Uses variable-length encoding. Signed int value. These more efficiently encode negative numbers than regular int64s.</td>
+            <td>int64</td>
+            <td>long</td>
+            <td>int/long</td>
+            <td>int64</td>
+            <td>long</td>
+            <td>integer/string</td>
+            <td>Bignum</td>
+          </tr>
+        
+          <tr id="fixed32">
+            <td>fixed32</td>
+            <td>Always four bytes. More efficient than uint32 if values are often greater than 2^28.</td>
+            <td>uint32</td>
+            <td>int</td>
+            <td>int</td>
+            <td>uint32</td>
+            <td>uint</td>
+            <td>integer</td>
+            <td>Bignum or Fixnum (as required)</td>
+          </tr>
+        
+          <tr id="fixed64">
+            <td>fixed64</td>
+            <td>Always eight bytes. More efficient than uint64 if values are often greater than 2^56.</td>
+            <td>uint64</td>
+            <td>long</td>
+            <td>int/long</td>
+            <td>uint64</td>
+            <td>ulong</td>
+            <td>integer/string</td>
+            <td>Bignum</td>
+          </tr>
+        
+          <tr id="sfixed32">
+            <td>sfixed32</td>
+            <td>Always four bytes.</td>
+            <td>int32</td>
+            <td>int</td>
+            <td>int</td>
+            <td>int32</td>
+            <td>int</td>
+            <td>integer</td>
+            <td>Bignum or Fixnum (as required)</td>
+          </tr>
+        
+          <tr id="sfixed64">
+            <td>sfixed64</td>
+            <td>Always eight bytes.</td>
+            <td>int64</td>
+            <td>long</td>
+            <td>int/long</td>
+            <td>int64</td>
+            <td>long</td>
+            <td>integer/string</td>
+            <td>Bignum</td>
+          </tr>
+        
+          <tr id="bool">
+            <td>bool</td>
+            <td></td>
+            <td>bool</td>
+            <td>boolean</td>
+            <td>boolean</td>
+            <td>bool</td>
+            <td>bool</td>
+            <td>boolean</td>
+            <td>TrueClass/FalseClass</td>
+          </tr>
+        
+          <tr id="string">
+            <td>string</td>
+            <td>A string must always contain UTF-8 encoded or 7-bit ASCII text.</td>
+            <td>string</td>
+            <td>String</td>
+            <td>str/unicode</td>
+            <td>string</td>
+            <td>string</td>
+            <td>string</td>
+            <td>String (UTF-8)</td>
+          </tr>
+        
+          <tr id="bytes">
+            <td>bytes</td>
+            <td>May contain any arbitrary sequence of bytes.</td>
+            <td>string</td>
+            <td>ByteString</td>
+            <td>str</td>
+            <td>[]byte</td>
+            <td>ByteString</td>
+            <td>string</td>
+            <td>String (ASCII-8BIT)</td>
+          </tr>
+        
+      </tbody>
+    </table>
+  </body>
+</html>
+

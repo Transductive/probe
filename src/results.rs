@@ -142,6 +142,7 @@ impl Cursors {
             bail!("cursor capacity reached");
         }
         let id = Uuid::new_v4().to_string();
+        batches.stream.mark_cursor(true);
         entries.insert(
             id.clone(),
             Entry {
@@ -158,7 +159,21 @@ impl Cursors {
             .lock()
             .expect("cursor lock poisoned")
             .remove(id)?;
-        (entry.expires > Instant::now()).then_some(entry.batches)
+        if entry.expires <= Instant::now() {
+            return None;
+        }
+        entry.batches.stream.mark_cursor(false);
+        Some(entry.batches)
+    }
+
+    pub fn pending(&self) -> usize {
+        let now = Instant::now();
+        self.entries
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|entry| entry.expires > now)
+            .count()
     }
 
     pub fn expire(&self) {

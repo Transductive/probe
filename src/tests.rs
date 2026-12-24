@@ -291,6 +291,13 @@ async fn cursor_preserves_preview_batches_and_is_single_use() {
     assert_eq!(response.status(), StatusCode::ACCEPTED);
     let result: Value = serde_json::from_slice(&body(response).await).unwrap();
     let url = result["cursor_url"].as_str().unwrap();
+    let admin: Value =
+        serde_json::from_slice(&body(get(&router, "/v1/admin").await).await).unwrap();
+    assert_eq!(admin["node_count"], 1);
+    assert_eq!(admin["pending_cursors"], 1);
+    assert_eq!(admin["traffic"]["submitted"], 1);
+    assert_eq!(admin["traffic"]["recent"][0]["status"], "awaiting_cursor");
+    assert_eq!(admin["traffic"]["recent"][0]["engine_id"], 0);
     let response = get(&router, url).await;
     assert_eq!(response.headers()["content-type"], "application/x-ndjson");
     let rows: Vec<Value> = serde_json::Deserializer::from_slice(&body(response).await)
@@ -299,6 +306,14 @@ async fn cursor_preserves_preview_batches_and_is_single_use() {
         .unwrap();
     assert_eq!(rows, vec![json!({"n":1}), json!({"n":2}), json!({"n":3})]);
     assert_eq!(get(&router, url).await.status(), StatusCode::NOT_FOUND);
+    let admin: Value =
+        serde_json::from_slice(&body(get(&router, "/v1/admin").await).await).unwrap();
+    assert_eq!(admin["pending_cursors"], 0);
+    assert_eq!(admin["traffic"]["completed"], 1);
+    assert_eq!(admin["traffic"]["rows"], 3);
+    assert_eq!(admin["traffic"]["recent"][0]["status"], "completed");
+    let schema = body(get(&router, "/docs/schema.graphql").await).await;
+    assert!(String::from_utf8_lossy(&schema).contains("sqlBatches"));
 }
 
 #[tokio::test]

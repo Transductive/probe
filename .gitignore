@@ -1,3 +1,5 @@
 /target
 .env
 /config.json
+/web/node_modules
+/web/dist

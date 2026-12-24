@@ -8,7 +8,7 @@ use axum::{
     body::Body,
     extract::{Path, Query, State},
     http::{StatusCode, header},
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use bytes::Bytes;
@@ -170,11 +170,23 @@ pub fn router(app: Arc<App>) -> Router {
         .data(app.clone())
         .finish();
     let subscriptions = GraphQLSubscription::new(schema.clone());
+    let schema_sdl = schema.sdl();
     Router::new()
         .route("/health", get(|| async { StatusCode::OK }))
         .route("/v1/query", post(submit))
         .route("/v1/cursors/{id}", get(cursor))
         .route("/v1/engines", get(load))
+        .route("/v1/admin", get(admin))
+        .route("/docs", get(|| async { Redirect::temporary("/#/docs") }))
+        .route(
+            "/docs/schema.graphql",
+            get(move || async move {
+                (
+                    [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                    schema_sdl,
+                )
+            }),
+        )
         .route(
             "/graphql",
             post(move |Json(request): Json<async_graphql::Request>| {
@@ -241,6 +253,14 @@ async fn load(State(app): State<Arc<App>>) -> Json<Value> {
     Json(
         json!({"policy": app.pool.policy(), "engines": app.pool.loads(), "admission": app.pool.admission_load()}),
     )
+}
+
+async fn admin(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(json!({
+        "node_count": 1, "cluster_mode": "standalone", "policy": app.pool.policy(),
+        "engines": app.pool.loads(), "admission": app.pool.admission_load(),
+        "traffic": app.pool.activity(), "pending_cursors": app.cursors.pending(),
+    }))
 }
 
 fn failure(status: StatusCode, error: anyhow::Error) -> Response {

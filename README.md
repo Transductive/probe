@@ -129,6 +129,24 @@ docker compose -f infrastructure/compose.yaml up -d --build
 
 The stack starts Probe, an OpenTelemetry Collector, Prometheus, Loki, and Grafana. Open the [Probe dashboard](http://localhost:3000/d/probe-query-engine/probe-query-engine) for query throughput, latency, queue depth, admission wait, engine activity, and logs. Prometheus is available at `http://localhost:9090`, and Loki at `http://localhost:3100`. All host ports bind to loopback.
 
+## Admin console and API reference
+
+The Compose build includes the React console at [http://localhost:8080](http://localhost:8080). The query flow view polls the read-only `GET /v1/admin` endpoint and shows admission depth, pending cursors, engine resource utilization, query assignment, rows and batches produced, and recent query outcomes. Activity totals reset with the service, and the recent history is capped at 128 queries. Query text and individual result values are excluded from the activity history. The topology reports the current standalone node and its engine pool.
+
+Visit [http://localhost:8080/docs](http://localhost:8080/docs) for the integrated references:
+
+- Swagger UI reads the OpenAPI document at `/docs/openapi.json` and sends HTTP requests to Probe.
+- GraphiQL uses the live `/graphql` endpoint for queries and WebSocket subscriptions. Download the runtime-generated SDL at `/docs/schema.graphql`.
+- Arrow Flight documentation includes the upstream Flight.proto, generated protoc-gen-doc reference, supported operations, and PyArrow and Rust examples.
+
+For frontend development, run `pnpm install` and `pnpm dev` in `web/` while Probe is running. To serve the UI with a locally compiled Probe, run `pnpm build` in `web/`; the service serves `web/dist` by default (override with `PROBE_UI_DIR`).
+
+The Flight reference is generated from the Apache Arrow Rust version pinned in Cargo.lock. When upgrading the Arrow Flight crate, update `web/public/docs/flight/Flight.proto` and regenerate `reference.html` with the pinned generator image:
+
+```sh
+docker run --rm -v "$PWD/web/public/docs/flight:/protos:ro" -v "$PWD/web/public/docs/flight:/out" pseudomuto/protoc-gen-doc:1.5.1 --doc_opt=html,reference.html Flight.proto
+```
+
 The Dockerized service uses the built-in local catalog. To run Probe on the host with a custom Iceberg catalog configuration, start only the infrastructure services using `docker compose -f infrastructure/compose.yaml up -d collector prometheus loki grafana` and set `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317` when launching Probe. Structured Probe events are sent to Loki via OTLP and console output remains available. Grafana provisions both datasources automatically.
 
 Stop the stack with `docker compose -f infrastructure/compose.yaml down`. Prometheus, Loki, and Grafana data persist in named volumes.

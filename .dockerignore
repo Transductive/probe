@@ -3,3 +3,5 @@ target
 .env
 config.json
 infrastructure/.env
+web/node_modules
+web/dist
