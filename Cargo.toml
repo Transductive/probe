@@ -30,7 +30,7 @@ async-graphql = { version = "7", default-features = false }
 async-trait = "0.1"
 async-stream = "0.3"
 arrow = { version = "58.4", default-features = false, features = ["ipc", "json"] }
-arrow-flight = "58.4"
+arrow-flight = "60.1"
 arrow-select = "58.4"
 axum = { version = "0.8", features = ["http2", "ws"] }
 bytes = "1"
