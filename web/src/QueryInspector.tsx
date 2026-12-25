@@ -5,13 +5,16 @@ import {
   Code2,
   Copy,
   LoaderCircle,
+  Square,
   X,
 } from "lucide-react";
 import { requestJson } from "./catalogApi";
+import { isQueryActive } from "./types";
 import type {
   ObservedFlowEvent,
   QueryActivity,
   QueryDetail,
+  QueryProfile,
   SlotPhase,
 } from "./types";
 import {
@@ -22,6 +25,53 @@ import {
 } from "./QueryFlow";
 
 const number = new Intl.NumberFormat("en-US");
+const metricNumber = (value: number | null) => value === null ? "—" : number.format(value);
+function bytes(value: number | null) {
+  if (value === null) return "—";
+  if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(2)} GiB`;
+  if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(2)} MiB`;
+  if (value >= 1024) return `${(value / 1024).toFixed(2)} KiB`;
+  return `${number.format(value)} B`;
+}
+
+function ExecutionProfile({ profile }: { profile: QueryProfile }) {
+  const scanBytes = profile.iceberg_scans.filter((scan) => scan.bytes_read !== null).map((scan) => scan.bytes_read!);
+  return <section className="query-inspector-section">
+    <div className="query-inspector-section-heading">
+      <h3>Execution Profile</h3>
+      <span className="tag blue">{profile.finalized ? "Final" : "Live"}</span>
+    </div>
+    {!!profile.iceberg_scans.length && <>
+      <div className="query-profile-total">Iceberg Storage Read <strong>{scanBytes.length ? bytes(scanBytes.reduce((sum, value) => sum + value, 0)) : "—"}</strong></div>
+      <h4>Iceberg Snapshots</h4>
+      {profile.iceberg_scans.map((scan) => <details className="query-profile-operator" key={scan.operator_id} open>
+        <summary>{scan.catalog}.{scan.database}.{scan.table}</summary>
+        <dl className="query-client-details">
+          <div><dt>Snapshot ID</dt><dd className="mono">{scan.snapshot_id ?? "Empty Table"}</dd></div>
+          <div><dt>Table UUID</dt><dd className="mono">{scan.table_uuid}</dd></div>
+          <div><dt>Snapshot Data Files</dt><dd>{metricNumber(scan.snapshot_data_files)}</dd></div>
+          <div><dt>Files Selected</dt><dd>{number.format(scan.files_selected)}</dd></div>
+          <div><dt>Files Pruned</dt><dd>{metricNumber(scan.files_pruned)}</dd></div>
+          <div><dt>Selected File Size</dt><dd>{bytes(scan.selected_file_bytes)}</dd></div>
+          <div><dt>Storage Bytes Read</dt><dd>{bytes(scan.bytes_read)}</dd></div>
+          <div><dt>Scan Wait</dt><dd>{number.format(scan.read_wait_ms)} ms</dd></div>
+        </dl>
+      </details>)}
+    </>}
+    <details className="query-profile-operator" open>
+      <summary>Physical Plan</summary>
+      <pre><code>{profile.physical_plan}</code></pre>
+    </details>
+    <h4>Operator Metrics</h4>
+    {profile.operators.map((operator) => <details className="query-profile-operator" key={operator.id}>
+      <summary><span className="mono muted">#{operator.id}</span> {operator.name} <small className="muted">{operator.metrics.length} Metrics</small></summary>
+      {operator.metrics.length > 0 ? <dl className="query-inspector-metrics">
+        {operator.metrics.map((metric) => <div key={metric.name}><dt>{formatEnumLabel(metric.name)}</dt><dd className="mono">{metric.display}</dd></div>)}
+      </dl> : <p className="muted small">Operator metrics unavailable.</p>}
+    </details>)}
+    {profile.truncated && <p className="small muted">Profile reached its bounded retention limit.</p>}
+  </section>;
+}
 const slotPhases: Record<SlotPhase, string> = {
   planning: "Planning",
   execution: "Execution",
@@ -51,25 +101,31 @@ export default function QueryInspector({
   const [detail, setDetail] = useState<QueryDetail>();
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelError, setCancelError] = useState("");
 
   useEffect(() => {
     const element = dialog.current;
     element?.showModal();
     const controller = new AbortController();
-    requestJson<QueryDetail>(`/v1/admin/queries/${encodeURIComponent(id)}`, {
-      signal: controller.signal,
-    })
-      .then(setDetail)
-      .catch((err: unknown) => {
-        if (!controller.signal.aborted)
-          setError(
-            err instanceof Error
-              ? err.message
-              : "Unable to load query details.",
-          );
-      });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function refresh() {
+      try {
+        const result = await requestJson<QueryDetail>(`/v1/admin/queries/${encodeURIComponent(id)}`, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        setDetail(result);
+        setError("");
+        if (isQueryActive(result.query)) timer = setTimeout(() => void refresh(), 1000);
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setError(err instanceof Error ? err.message : "Unable to load query details.");
+        timer = setTimeout(() => void refresh(), 2000);
+      }
+    }
+    void refresh();
     return () => {
       controller.abort();
+      clearTimeout(timer);
       element?.close();
     };
   }, [id]);
@@ -79,6 +135,7 @@ export default function QueryInspector({
       ? query
       : detail?.query;
   const slot = activity?.slot;
+  const canCancel = !!activity && isQueryActive(activity);
   const timeline = events
     .filter((event) => event.query.id === id)
     .slice(0, 16)
@@ -91,6 +148,17 @@ export default function QueryInspector({
       setCopied(true);
     } catch {
       setCopied(false);
+    }
+  }
+
+  async function cancelQuery() {
+    setCancelling(true);
+    setCancelError("");
+    try {
+      await requestJson(`/v1/admin/queries/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+    } catch (error) {
+      setCancelError(error instanceof Error ? error.message : "Cancellation Failed");
+      setCancelling(false);
     }
   }
 
@@ -130,14 +198,16 @@ export default function QueryInspector({
                 className={`tag ${activity.status === "completed" ? "teal" : ["failed", "rejected"].includes(activity.status) ? "red" : ["queued", "awaiting_cursor"].includes(activity.status) ? "amber" : "blue"}`}
               >
                 <i />
-                {formatEnumLabel(activity.status)}
+                Execution {formatEnumLabel(activity.status)}
               </span>
+              {activity.metadata_only ? <span className="tag"><i /> Schema Only</span> : activity.delivery_status && <span className={`tag ${activity.delivery_status === "completed" ? "teal" : ["interrupted", "abandoned"].includes(activity.delivery_status) ? "red" : "amber"}`}><i /> Delivery {formatEnumLabel(activity.delivery_status)}</span>}
               <span className="mono muted">
                 {activity.catalog} / {activity.database}
               </span>
               {activity.stop_reason && (
                 <span className="muted">{formatEnumLabel(activity.stop_reason)}</span>
               )}
+              {canCancel && <button className="outline-button sql-cancel" disabled={cancelling} onClick={() => void cancelQuery()}><Square size={13} /> {cancelling ? "Cancelling…" : "Cancel Query"}</button>}
             </div>
             <dl className="query-inspector-metrics">
               <div>
@@ -155,6 +225,7 @@ export default function QueryInspector({
               </div>
               {activity.backend_uuid && <div><dt>Backend UUID</dt><dd className="mono" title={activity.backend_uuid}>{activity.backend_uuid}</dd></div>}
               {activity.engine_uuid && <div><dt>Engine UUID</dt><dd className="mono" title={activity.engine_uuid}>{activity.engine_uuid}</dd></div>}
+              {detail?.trace_id && <div><dt>Trace ID{detail.trace_sampled ? "" : " (Unsampled)"}</dt><dd className="mono" title={detail.trace_id}>{detail.trace_id}</dd></div>}
               <div>
                 <dt>Admission Wait</dt>
                 <dd>
@@ -218,6 +289,7 @@ export default function QueryInspector({
             )}
           </>
         )}
+        {cancelError && <div className="query-inspector-error" role="alert"><CircleAlert size={17} />{cancelError}</div>}
         {error ? (
           <div className="query-inspector-error" role="alert">
             <CircleAlert size={17} />
@@ -274,6 +346,7 @@ export default function QueryInspector({
                 </p>
               )}
             </section>
+            {detail.profile && <ExecutionProfile profile={detail.profile} />}
           </>
         )}
         {timeline.length > 0 && (

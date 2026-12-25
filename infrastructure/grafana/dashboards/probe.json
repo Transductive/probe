@@ -281,6 +281,11 @@
             "type": "prometheus",
             "uid": "probe-prometheus"
           }
+        },
+        {
+          "expr": "sum by (transport, kind) (rate(probe_ingress_rejected_total[1m]))",
+          "legendFormat": "Ingress {{transport}} {{kind}}",
+          "refId": "B"
         }
       ]
     },
@@ -623,6 +628,49 @@
           },
           "legendFormat": "Engine {{engine_id}} · {{engine_uuid}}"
         }
+      ]
+    },
+    {
+      "gridPos": { "w": 24, "h": 8, "y": 48, "x": 0 },
+      "options": { "legend": { "placement": "bottom", "displayMode": "list" } },
+      "type": "timeseries",
+      "title": "Pool Spill Budget and Filesystem Headroom",
+      "datasource": { "type": "prometheus", "uid": "probe-prometheus" },
+      "fieldConfig": { "overrides": [], "defaults": { "min": 0, "unit": "bytes" } },
+      "id": 17,
+      "targets": [
+        {
+          "expr": "max by (probe_backend_uuid, kind) (probe_backend_spill_bytes{kind=~\"used|limit|headroom|admission_limit|admission_headroom|filesystem_available|minimum_free\"})",
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "probe-prometheus" },
+          "legendFormat": "{{kind}} · {{probe_backend_uuid}}"
+        }
+      ]
+    },
+    {
+      "gridPos": { "w": 12, "h": 8, "y": 56, "x": 0 },
+      "options": { "legend": { "placement": "bottom", "displayMode": "list" } },
+      "type": "timeseries",
+      "title": "Iceberg Storage I/O",
+      "datasource": { "type": "prometheus", "uid": "probe-prometheus" },
+      "fieldConfig": { "overrides": [], "defaults": { "min": 0 } },
+      "id": 18,
+      "targets": [
+        { "expr": "max by (probe_backend_uuid, scope, engine_id) (probe_storage_io_in_flight)", "refId": "A", "legendFormat": "In Flight {{scope}} {{engine_id}} · {{probe_backend_uuid}}" },
+        { "expr": "max by (probe_backend_uuid, scope, engine_id, kind) (probe_storage_io_waiting)", "refId": "B", "legendFormat": "Waiting {{kind}} {{scope}} {{engine_id}} · {{probe_backend_uuid}}" }
+      ]
+    },
+    {
+      "gridPos": { "w": 12, "h": 8, "y": 56, "x": 12 },
+      "options": { "legend": { "placement": "bottom", "displayMode": "list" } },
+      "type": "timeseries",
+      "title": "Catalog and Storage Circuit Rejections",
+      "datasource": { "type": "prometheus", "uid": "probe-prometheus" },
+      "fieldConfig": { "overrides": [], "defaults": { "min": 0, "unit": "ops" } },
+      "id": 19,
+      "targets": [
+        { "expr": "sum by (probe_backend_uuid, catalog, reason) (rate(probe_catalog_circuit_rejected_total[1m]))", "refId": "A", "legendFormat": "Metadata {{catalog}} · {{reason}}" },
+        { "expr": "sum by (probe_backend_uuid, catalog, reason) (rate(probe_storage_circuit_rejected_total[1m]))", "refId": "B", "legendFormat": "Storage {{catalog}} · {{reason}}" }
       ]
     }
   ]

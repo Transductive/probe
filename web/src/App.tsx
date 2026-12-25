@@ -25,6 +25,7 @@ import type { QueryActivity } from "./types";
 import { requestJson } from "./catalogApi";
 import QueryFlow, {
   activeStatuses,
+  baseTransport,
   formatEnumLabel,
   transports,
 } from "./QueryFlow";
@@ -194,6 +195,7 @@ function QueryRow({
           <i />
           {formatEnumLabel(query.status)}
         </span>
+        {query.metadata_only ? <small>Schema Only</small> : query.delivery_status && query.delivery_status !== "not_started" && <small>Delivery {formatEnumLabel(query.delivery_status)}</small>}
       </td>
       <td>
         {query.engine_id === null
@@ -280,7 +282,7 @@ function Dashboard({
     0,
   );
   const recent = traffic.recent.filter(
-    (q) => transport === "all" || q.transport === transport,
+    (q) => transport === "all" || baseTransport(q.transport) === transport,
   );
   return (
     <div className="page">
@@ -383,7 +385,7 @@ function Dashboard({
               <Activity size={19} /> Query Activity
             </h2>
             <p className="muted small">
-              Recent query lifecycle · last {traffic.recent.length} requests
+              {traffic.history ? `Retained ${traffic.history.retained_completed} / ${traffic.history.capacity} · ${traffic.history.ttl_seconds === null ? "Size-Based Retention" : `TTL ${traffic.history.ttl_seconds}s`}` : `Recent Query Lifecycle · Last ${traffic.recent.length} Requests`}
             </p>
           </div>
           <label className="filter">

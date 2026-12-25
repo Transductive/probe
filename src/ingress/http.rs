@@ -1,4 +1,9 @@
-use std::{convert::Infallible, net::SocketAddr};
+//! HTTP SQL submission, cursor redemption, engine discovery, and admin event routes.
+//!
+//! Small results are encoded inline. Larger responses publish a single-use cursor
+//! or stream directly as NDJSON or Arrow IPC.
+
+use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 
 use arrow::ipc::writer::StreamWriter;
 use axum::{
@@ -22,12 +27,13 @@ use crate::{
         AdminEvent, DeliveryChannel, QueryBatches, QueryCall, QueryIdentity, QueryPreview,
         QueryRequest,
     },
-    encoding::ndjson,
+    encoding::{arrow_chunk, fit_chunk, fit_ipc_chunk, ndjson},
+    limits::{BudgetedWriter, ResultBudget},
 };
 
 use super::{
     IngressState, catalog_http, failure, graphql, http_error, query_client,
-    response::{Format, ResultEnvelope},
+    response::{Format, ResultDelivery, ResultEnvelope, encoded_json_response},
 };
 
 #[derive(Deserialize)]
@@ -49,7 +55,7 @@ struct CursorOptions {
 pub(super) fn router(state: IngressState) -> Router {
     Router::new()
         .merge(catalog_http::router())
-        .merge(graphql::router(state.queries.clone()))
+        .merge(graphql::router(state.clone()))
         .route("/health", get(health))
         .route("/v1/query", post(submit))
         .route(
@@ -65,6 +71,7 @@ pub(super) fn router(state: IngressState) -> Router {
         .route("/v1/admin/config", get(admin_config))
         .route("/v1/admin/events", get(admin_events))
         .route("/v1/admin/queries/{id}", get(admin_query))
+        .route("/v1/admin/queries/{id}/cancel", post(cancel_query))
         .route("/docs", get(|| async { Redirect::temporary("/#/docs") }))
         .with_state(state)
 }
@@ -89,32 +96,115 @@ async fn submit(
             );
         }
         return match state.queries.stream(call).await {
-            Ok(batches) => stream_response(batches, format),
+            Ok(batches) => stream_response(batches, format, state.budget.clone()),
             Err(error) => http_error(error),
         };
     }
 
-    match state.queries.preview(call, format.preview_encoding()).await {
-        Ok(QueryPreview::Inline(batches)) => match format {
+    let preview = state.queries.preview(call, format.preview_encoding()).await;
+    let preview = match preview {
+        Ok(QueryPreview::Inline(inline)) if matches!(format, Format::Json) => {
+            let size = inline
+                .json_rows_bytes
+                .and_then(|rows| ResultEnvelope::inline_size(&inline.batches, rows).ok());
+            if size.is_none_or(|size| {
+                size > inline
+                    .inline_bytes_limit
+                    .min(state.budget.limits.encoded_bytes)
+            }) {
+                inline
+                    .batches
+                    .source
+                    .into_cursor()
+                    .await
+                    .map(QueryPreview::Cursor)
+            } else {
+                Ok(QueryPreview::Inline(inline))
+            }
+        }
+        other => other,
+    };
+    match preview {
+        Ok(QueryPreview::Inline(inline)) => match format {
             Format::Json => {
+                let batches = inline.batches;
                 let identity = batches.identity();
-                match ResultEnvelope::inline(batches, DeliveryChannel::Http).await {
-                    Ok(result) => with_query_headers(Json(result).into_response(), &identity),
-                    Err(error) => failure(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+                match ResultEnvelope::inline(
+                    batches,
+                    DeliveryChannel::Http,
+                    state.budget.clone(),
+                    true,
+                )
+                .await
+                {
+                    Ok((result, reservations, delivery)) => {
+                        let budget = state.budget.clone();
+                        let bytes = match tokio::task::spawn_blocking(move || {
+                            let _reservations = reservations;
+                            let mut writer = BudgetedWriter::new(budget);
+                            serde_json::to_writer(&mut writer, &result)?;
+                            Ok::<_, serde_json::Error>(writer.take())
+                        })
+                        .await
+                        {
+                            Ok(Ok(bytes)) => bytes,
+                            Ok(Err(error)) => {
+                                return with_query_headers(
+                                    failure(StatusCode::PAYLOAD_TOO_LARGE, error.to_string()),
+                                    &identity,
+                                );
+                            }
+                            Err(error) => {
+                                return with_query_headers(
+                                    failure(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+                                    &identity,
+                                );
+                            }
+                        };
+                        with_query_headers(
+                            encoded_json_response(bytes, Some(ResultDelivery::Inline(delivery))),
+                            &identity,
+                        )
+                    }
+                    Err(error) => with_query_headers(
+                        match error.downcast_ref::<crate::contract::ServiceError>() {
+                            Some(error) => http_error(error.clone()),
+                            None => failure(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+                        },
+                        &identity,
+                    ),
                 }
             }
-            format => stream_response(batches, format),
+            format => stream_response(inline.batches, format, state.budget.clone()),
         },
         Ok(QueryPreview::Cursor(cursor)) => {
             let identity = cursor.identity.clone();
-            with_query_headers(
-                (
-                    StatusCode::ACCEPTED,
-                    Json(ResultEnvelope::cursor(cursor, format)),
-                )
-                    .into_response(),
-                &identity,
-            )
+            let (envelope, publication) = ResultEnvelope::cursor(cursor, format);
+            let budget = state.budget.clone();
+            let bytes = match tokio::task::spawn_blocking(move || {
+                let mut writer = BudgetedWriter::new(budget);
+                serde_json::to_writer(&mut writer, &envelope)?;
+                Ok::<_, serde_json::Error>(writer.take())
+            })
+            .await
+            {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(error)) => {
+                    return with_query_headers(
+                        failure(StatusCode::PAYLOAD_TOO_LARGE, error.to_string()),
+                        &identity,
+                    );
+                }
+                Err(error) => {
+                    return with_query_headers(
+                        failure(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+                        &identity,
+                    );
+                }
+            };
+            let mut response = encoded_json_response(bytes, Some(publication));
+            *response.status_mut() = StatusCode::ACCEPTED;
+            with_query_headers(response, &identity)
         }
         Err(error) => http_error(error),
     }
@@ -134,7 +224,7 @@ async fn cursor(
     Query(options): Query<CursorOptions>,
 ) -> Response {
     match state.queries.claim_cursor(&id).await {
-        Ok(batches) => stream_response(batches, options.format),
+        Ok(batches) => stream_response(batches, options.format, state.budget.clone()),
         Err(error) => http_error(error),
     }
 }
@@ -177,6 +267,20 @@ async fn admin_query(State(state): State<IngressState>, Path(id): Path<String>) 
     }
 }
 
+async fn cancel_query(State(state): State<IngressState>, Path(id): Path<String>) -> Response {
+    let Ok(id) = Uuid::parse_str(&id) else {
+        return failure(StatusCode::BAD_REQUEST, "invalid query UUID");
+    };
+    match state.admin.cancel_query(&id.to_string()).await {
+        Ok(()) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({"query_id": id, "status": "cancellation_requested"})),
+        )
+            .into_response(),
+        Err(error) => http_error(error),
+    }
+}
+
 async fn admin_events(
     State(state): State<IngressState>,
 ) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
@@ -185,27 +289,56 @@ async fn admin_events(
             AdminEvent::Snapshot(value) => ("snapshot", value),
             AdminEvent::Activity(value) => ("activity", value),
             AdminEvent::Resync(value) => ("resync", value),
+            AdminEvent::SnapshotText(value) => {
+                return Ok(Event::default().event("snapshot").data(value.as_ref()));
+            }
+            AdminEvent::ResyncText(value) => {
+                return Ok(Event::default().event("resync").data(value.as_ref()));
+            }
         };
         Ok(Event::default().event(name).data(value.to_string()))
     });
     Sse::new(events).keep_alive(KeepAlive::default())
 }
 
-fn stream_response(mut batches: QueryBatches, format: Format) -> Response {
+fn stream_response(
+    mut batches: QueryBatches,
+    format: Format,
+    budget: Arc<ResultBudget>,
+) -> Response {
     let identity = batches.identity();
+    batches.source.begin_delivery(DeliveryChannel::Http);
     let response = if matches!(format, Format::Arrow) {
         let schema = batches.schema.clone();
         let stream = async_stream::try_stream! {
-            let mut writer = StreamWriter::try_new(Vec::new(), &schema).map_err(std::io::Error::other)?;
-            yield Bytes::from(std::mem::take(writer.get_mut()));
+            let mut writer = StreamWriter::try_new(BudgetedWriter::new(budget.clone()), &schema).map_err(std::io::Error::other)?;
+            if batches.source.is_cancelled() { Err(std::io::Error::other("query delivery cancelled"))?; }
+            yield writer.get_mut().take();
             while let Some(batch) = batches.source.next().await {
                 let batch = batch.map_err(std::io::Error::other)?;
-                writer.write(&batch).map_err(std::io::Error::other)?;
-                batches.source.delivered(DeliveryChannel::Http, batch.num_rows(), 1);
-                yield Bytes::from(std::mem::take(writer.get_mut()));
+                let mut offset = 0;
+                let mut preferred = batch.num_rows();
+                while offset < batch.num_rows() {
+                    let source = batch.clone();
+                    let encoding_budget = budget.clone();
+                    let workspace = budget.reserve_batch(batch.get_array_memory_size()).map_err(std::io::Error::other)?;
+                    let (data, rows) = tokio::task::spawn_blocking(move || {
+                        let _workspace = workspace;
+                        fit_ipc_chunk(&source, offset, preferred, &encoding_budget, |slice| arrow_chunk(slice, encoding_budget.clone()))
+                    }).await.map_err(std::io::Error::other)?.map_err(std::io::Error::other)?;
+                    if batches.source.is_cancelled() { Err(std::io::Error::other("query delivery cancelled"))?; }
+                    preferred = if data.iter().all(|message| message.len() < budget.limits.encoded_bytes / 2) { rows.saturating_mul(2) } else { rows };
+                    for message in data {
+                        if batches.source.is_cancelled() { Err(std::io::Error::other("query delivery cancelled"))?; }
+                        yield message;
+                    }
+                    batches.source.delivered(DeliveryChannel::Http, rows, 1);
+                    offset += rows;
+                }
             }
             writer.finish().map_err(std::io::Error::other)?;
-            yield Bytes::from(std::mem::take(writer.get_mut()));
+            yield writer.get_mut().take();
+            batches.source.finish_delivery(DeliveryChannel::Http);
         };
         let stream = futures::StreamExt::map(
             stream,
@@ -220,10 +353,24 @@ fn stream_response(mut batches: QueryBatches, format: Format) -> Response {
         let stream = async_stream::try_stream! {
             while let Some(batch) = batches.source.next().await {
                 let batch = batch.map_err(std::io::Error::other)?;
-                let data = ndjson(&batch).map_err(std::io::Error::other)?;
-                batches.source.delivered(DeliveryChannel::Http, batch.num_rows(), 1);
-                if !data.is_empty() { yield Bytes::from(data); }
+                let mut offset = 0;
+                let mut preferred = batch.num_rows();
+                while offset < batch.num_rows() {
+                    let source = batch.clone();
+                    let workspace = budget.reserve_batch(batch.get_array_memory_size()).map_err(std::io::Error::other)?;
+                    let encoding_budget = budget.clone();
+                    let (data, rows) = tokio::task::spawn_blocking(move || {
+                        let _workspace = workspace;
+                        fit_chunk(&source, offset, preferred, |slice| ndjson(slice, encoding_budget.clone()))
+                    }).await.map_err(std::io::Error::other)?.map_err(std::io::Error::other)?;
+                    if batches.source.is_cancelled() { Err(std::io::Error::other("query delivery cancelled"))?; }
+                    preferred = if data.len() < budget.limits.encoded_bytes / 2 { rows.saturating_mul(2) } else { rows };
+                    if !data.is_empty() { yield data; }
+                    batches.source.delivered(DeliveryChannel::Http, rows, 1);
+                    offset += rows;
+                }
             }
+            batches.source.finish_delivery(DeliveryChannel::Http);
         };
         let stream = futures::StreamExt::map(
             stream,

@@ -2,6 +2,18 @@ export interface CatalogSummary {
   name: string;
   kind: "local" | "rest" | "glue";
   source: "builtin" | "boot" | "runtime";
+  ready?: boolean;
+  circuit?: CatalogCircuit;
+  storage_circuit?: CatalogCircuit;
+}
+
+export interface CatalogCircuit {
+    state: "closed" | "open" | "half_open" | "disabled";
+    consecutive_failures: number;
+    retry_after_ms: number | null;
+    in_flight: number;
+    max_in_flight: number;
+    failure_threshold: number;
 }
 
 export type CreateTarget =
@@ -35,5 +47,6 @@ export async function requestJson<T>(
     }
     throw new Error(message.slice(0, 500) || `HTTP ${response.status}`);
   }
+  if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }

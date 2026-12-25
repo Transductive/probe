@@ -1,8 +1,11 @@
-use std::sync::Arc;
+//! Embedded catalog port for namespace and table discovery and management.
+//!
+//! These operations use native Iceberg catalog calls under independent management
+//! and dependency concurrency limits.
 
 use anyhow::Result;
 use async_trait::async_trait;
-use iceberg::{Catalog, ErrorKind as IcebergErrorKind, NamespaceIdent, TableCreation, TableIdent};
+use iceberg::{ErrorKind as IcebergErrorKind, NamespaceIdent, TableCreation, TableIdent};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -13,11 +16,11 @@ use crate::contract::{
 
 use super::{
     LocalBackend,
-    catalog::{CatalogError, validate_name},
+    catalog::{CatalogAccess, CatalogError, validate_name},
 };
 
 impl LocalBackend {
-    fn catalog_client(&self, catalog: &str) -> Result<Arc<dyn Catalog>> {
+    fn catalog_client(&self, catalog: &str) -> Result<CatalogAccess> {
         if catalog == "local" {
             return Err(CatalogError::Invalid("the built-in local catalog is read-only").into());
         }
@@ -34,7 +37,21 @@ impl CatalogService for LocalBackend {
     async fn add_catalog(&self, config: CatalogConfig) -> ServiceResult<CatalogSummary> {
         let catalogs = self.pool.catalogs();
         catalogs
-            .admin(async { catalogs.add(config).await.map_err(catalog_error) })
+            .write_admin(|permit| async move {
+                catalogs.add(config, permit).await.map_err(catalog_error)
+            })
+            .await
+    }
+
+    async fn remove_catalog(&self, catalog: &str) -> ServiceResult<()> {
+        let catalogs = self.pool.catalogs();
+        catalogs
+            .write_admin(|permit| async move {
+                catalogs
+                    .remove(catalog, permit)
+                    .await
+                    .map_err(catalog_error)
+            })
             .await
     }
 
@@ -45,12 +62,11 @@ impl CatalogService for LocalBackend {
         self.pool
             .catalogs()
             .admin(async {
-                let namespaces = self
-                    .catalog_client(catalog)
-                    .map_err(catalog_error)?
-                    .list_namespaces(None)
+                let client = self.catalog_client(catalog).map_err(catalog_error)?;
+                let namespaces = client
+                    .call("list_namespaces", client.inner.list_namespaces(None))
                     .await
-                    .map_err(|error| catalog_error(error.into()))?;
+                    .map_err(catalog_error)?;
                 Ok(namespaces
                     .into_iter()
                     .filter(|namespace| namespace.len() == 1)
@@ -65,13 +81,19 @@ impl CatalogService for LocalBackend {
         let namespace = NamespaceIdent::new(request.name);
         self.pool
             .catalogs()
-            .admin(async {
-                self.catalog_client(catalog)
-                    .map_err(catalog_error)?
-                    .create_namespace(&namespace, request.properties)
+            .write_admin(|permit| async move {
+                let _permit = permit;
+                let client = self.catalog_client(catalog).map_err(catalog_error)?;
+                client
+                    .call(
+                        "create_namespace",
+                        client
+                            .inner
+                            .create_namespace(&namespace, request.properties),
+                    )
                     .await
                     .map(|_| ())
-                    .map_err(|error| catalog_error(error.into()))
+                    .map_err(catalog_error)
             })
             .await
     }
@@ -88,12 +110,11 @@ impl CatalogService for LocalBackend {
         self.pool
             .catalogs()
             .admin(async {
-                let tables = self
-                    .catalog_client(catalog)
-                    .map_err(catalog_error)?
-                    .list_tables(&namespace)
+                let client = self.catalog_client(catalog).map_err(catalog_error)?;
+                let tables = client
+                    .call("list_tables", client.inner.list_tables(&namespace))
                     .await
-                    .map_err(|error| catalog_error(error.into()))?;
+                    .map_err(catalog_error)?;
                 Ok(tables.iter().map(|table| table.name().to_owned()).collect())
             })
             .await
@@ -107,7 +128,8 @@ impl CatalogService for LocalBackend {
     ) -> ServiceResult<String> {
         self.pool
             .catalogs()
-            .admin(async {
+            .write_admin(|permit| async move {
+                let _permit = permit;
                 let client = self.catalog_client(catalog).map_err(catalog_error)?;
                 validate_name(database).map_err(catalog_error)?;
                 let namespace = NamespaceIdent::new(database.to_owned());
@@ -132,7 +154,12 @@ impl CatalogService for LocalBackend {
                             )
                             .properties(request.properties)
                             .build();
-                        client.create_table(&namespace, creation).await
+                        client
+                            .call(
+                                "create_table",
+                                client.inner.create_table(&namespace, creation),
+                            )
+                            .await
                     }
                     TableRequest::Register(request) => {
                         validate_name(&request.name).map_err(catalog_error)?;
@@ -144,11 +171,16 @@ impl CatalogService for LocalBackend {
                         }
                         let ident = TableIdent::new(namespace, request.name);
                         client
-                            .register_table(&ident, request.metadata_location)
+                            .call(
+                                "register_table",
+                                client
+                                    .inner
+                                    .register_table(&ident, request.metadata_location),
+                            )
                             .await
                     }
                 }
-                .map_err(|error| catalog_error(error.into()))?;
+                .map_err(catalog_error)?;
                 Ok(table.identifier().name().to_owned())
             })
             .await
@@ -165,13 +197,16 @@ fn decode_field<T: DeserializeOwned>(field: &str, value: Value) -> ServiceResult
 }
 
 fn catalog_error(error: anyhow::Error) -> ServiceError {
-    if let Some(error) = error.downcast_ref::<CatalogError>() {
+    if let Some(error) = error.downcast_ref::<ServiceError>() {
+        error.clone()
+    } else if let Some(error) = error.downcast_ref::<CatalogError>() {
         let kind = match error {
             CatalogError::Invalid(_) => ErrorKind::InvalidArgument,
             CatalogError::Conflict => ErrorKind::Conflict,
             CatalogError::Missing => ErrorKind::NotFound,
             CatalogError::Connection => ErrorKind::Upstream,
             CatalogError::Persistence => ErrorKind::Internal,
+            CatalogError::Capacity => ErrorKind::ResourceExhausted,
         };
         ServiceError::new(kind, error.to_string())
     } else if let Some(error) = error.downcast_ref::<iceberg::Error>() {

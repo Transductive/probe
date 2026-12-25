@@ -1,20 +1,38 @@
+//! Rolling workload rates, latency observations, and marginal scaling estimates.
+//!
+//! Comparisons use cumulative counter differences within a single backend
+//! lifetime and check workload similarity before estimating marginal throughput.
+//! Schema-only planning contributes to demand without inflating data row counts.
+
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::contract::{LATENCY_BOUNDS_MICROS, LatencyHistogram, WorkloadLoad};
+use crate::contract::{LATENCY_BOUNDS_MICROS, LatencyHistogram, WorkloadCounters, WorkloadLoad};
 
+/// Thresholds for sustained pressure, demand, and marginal expansion efficiency.
+///
+/// Values guide advisory recommendations over the backend monitor's observation window.
 #[derive(Clone, Copy, Serialize)]
 pub struct ScalingPolicy {
+    /// Minimum fraction of observations with sustained pressure.
     pub pressure_fraction: f64,
+    /// Queue p95 latency target in milliseconds.
     pub queue_wait_target_ms: u64,
+    /// Rejection ratio that indicates meaningful unmet demand.
     pub rejection_fraction: f64,
+    /// CPU throttling fraction that indicates a shared scheduling constraint.
     pub throttle_fraction: f64,
+    /// Reservation time fraction spent waiting on consumers that indicates delivery pressure.
     pub consumer_wait_fraction: f64,
+    /// Minimum observations required before evaluating workload demand or throughput.
     pub minimum_observations: u64,
+    /// Maximum workload mix and demand difference allowed in marginal comparisons.
     pub workload_tolerance: f64,
+    /// Minimum observed marginal expansion efficiency to avoid diminishing returns.
     pub marginal_efficiency: f64,
+    /// Maximum age of a persisted expansion comparison baseline, in seconds.
     pub baseline_max_age_seconds: u64,
 }
 
@@ -68,6 +86,16 @@ pub(super) struct Rates {
     pub cancelled_per_second: f64,
     pub capacity_rejected_per_second: f64,
     pub unavailable_rejected_per_second: f64,
+    pub ingress_query_rejected_per_second: f64,
+    pub ingress_cursor_rejected_per_second: f64,
+    pub ingress_other_rejected_per_second: f64,
+    pub catalog_busy_rejected_per_second: f64,
+    pub catalog_unavailable_rejected_per_second: f64,
+    pub metadata_submitted_per_second: f64,
+    pub metadata_admitted_per_second: f64,
+    pub metadata_completed_per_second: f64,
+    pub metadata_capacity_rejected_per_second: f64,
+    pub metadata_unavailable_rejected_per_second: f64,
     pub rows_per_second: f64,
     pub batches_per_second: f64,
     pub arrow_bytes_per_second: f64,
@@ -82,6 +110,18 @@ impl Rates {
         self.cancelled_per_second += other.cancelled_per_second;
         self.capacity_rejected_per_second += other.capacity_rejected_per_second;
         self.unavailable_rejected_per_second += other.unavailable_rejected_per_second;
+        self.ingress_query_rejected_per_second += other.ingress_query_rejected_per_second;
+        self.ingress_cursor_rejected_per_second += other.ingress_cursor_rejected_per_second;
+        self.ingress_other_rejected_per_second += other.ingress_other_rejected_per_second;
+        self.catalog_busy_rejected_per_second += other.catalog_busy_rejected_per_second;
+        self.catalog_unavailable_rejected_per_second +=
+            other.catalog_unavailable_rejected_per_second;
+        self.metadata_submitted_per_second += other.metadata_submitted_per_second;
+        self.metadata_admitted_per_second += other.metadata_admitted_per_second;
+        self.metadata_completed_per_second += other.metadata_completed_per_second;
+        self.metadata_capacity_rejected_per_second += other.metadata_capacity_rejected_per_second;
+        self.metadata_unavailable_rejected_per_second +=
+            other.metadata_unavailable_rejected_per_second;
         self.rows_per_second += other.rows_per_second;
         self.batches_per_second += other.batches_per_second;
         self.arrow_bytes_per_second += other.arrow_bytes_per_second;
@@ -95,6 +135,9 @@ pub(super) struct Latencies {
     pub slot_duration_p95_ms: Option<f64>,
     pub execution_p95_ms: Option<f64>,
     pub first_batch_p95_ms: Option<f64>,
+    pub metadata_admission_wait_p95_ms: Option<f64>,
+    pub metadata_queue_wait_p95_ms: Option<f64>,
+    pub metadata_slot_duration_p95_ms: Option<f64>,
 }
 
 #[derive(Clone, Default)]
@@ -104,6 +147,9 @@ pub(super) struct Histograms {
     slot: [u64; 16],
     execution: [u64; 16],
     first_batch: [u64; 16],
+    metadata_admission: [u64; 16],
+    metadata_queue: [u64; 16],
+    metadata_slot: [u64; 16],
 }
 
 fn delta(first: &LatencyHistogram, last: &LatencyHistogram) -> Option<[u64; 16]> {
@@ -140,6 +186,9 @@ impl Histograms {
             (&mut self.slot, &other.slot),
             (&mut self.execution, &other.execution),
             (&mut self.first_batch, &other.first_batch),
+            (&mut self.metadata_admission, &other.metadata_admission),
+            (&mut self.metadata_queue, &other.metadata_queue),
+            (&mut self.metadata_slot, &other.metadata_slot),
         ] {
             for (target, source) in target.iter_mut().zip(source) {
                 *target = target.saturating_add(*source);
@@ -148,17 +197,56 @@ impl Histograms {
     }
 
     pub fn latencies(&self) -> Latencies {
+        let combined = |data: &[u64; 16], metadata: &[u64; 16]| {
+            std::array::from_fn(|index| data[index].saturating_add(metadata[index]))
+        };
         Latencies {
-            admission_wait_p95_ms: p95(&self.admission),
-            queue_wait_p95_ms: p95(&self.queue),
-            slot_duration_p95_ms: p95(&self.slot),
+            admission_wait_p95_ms: p95(&combined(&self.admission, &self.metadata_admission)),
+            queue_wait_p95_ms: p95(&combined(&self.queue, &self.metadata_queue)),
+            slot_duration_p95_ms: p95(&combined(&self.slot, &self.metadata_slot)),
             execution_p95_ms: p95(&self.execution),
             first_batch_p95_ms: p95(&self.first_batch),
+            metadata_admission_wait_p95_ms: p95(&self.metadata_admission),
+            metadata_queue_wait_p95_ms: p95(&self.metadata_queue),
+            metadata_slot_duration_p95_ms: p95(&self.metadata_slot),
         }
     }
     fn queue_samples(&self) -> u64 {
-        self.queue.iter().copied().sum()
+        self.queue.iter().chain(&self.metadata_queue).copied().sum()
     }
+}
+
+/// Metadata planning occupies the same engine resources as SQL execution.
+/// Keep source counters available for drill-down and sum them for decisions.
+pub(super) fn aggregate_counters(load: &WorkloadLoad) -> WorkloadCounters {
+    let mut counters = load.counters;
+    let metadata = &load.metadata;
+    counters.submitted = counters.submitted.saturating_add(metadata.submitted);
+    counters.admitted = counters.admitted.saturating_add(metadata.admitted);
+    counters.completed = counters.completed.saturating_add(metadata.completed);
+    counters.failed = counters.failed.saturating_add(metadata.failed);
+    counters.cancelled = counters.cancelled.saturating_add(metadata.cancelled);
+    counters.capacity_rejected = counters.capacity_rejected.saturating_add(
+        metadata
+            .capacity_rejected
+            .saturating_sub(metadata.catalog_busy_rejected),
+    );
+    counters.unavailable_rejected = counters
+        .unavailable_rejected
+        .saturating_add(metadata.unavailable_rejected);
+    counters.ingress_query_rejected = counters
+        .ingress_query_rejected
+        .saturating_add(metadata.ingress_rejected);
+    counters.catalog_busy_rejected = counters
+        .catalog_busy_rejected
+        .saturating_add(metadata.catalog_busy_rejected);
+    counters.catalog_unavailable_rejected = counters
+        .catalog_unavailable_rejected
+        .saturating_add(metadata.catalog_unavailable_rejected);
+    for (data, schema) in counters.query_mix.iter_mut().zip(metadata.query_mix) {
+        *data = data.saturating_add(schema);
+    }
+    counters
 }
 
 #[derive(Clone, Serialize)]
@@ -167,10 +255,16 @@ pub(super) struct WorkloadWindow {
     pub completed: u64,
     pub capacity_rejected: u64,
     pub capacity_rejection_fraction: f64,
+    pub ingress_rejected: u64,
+    pub ingress_rejection_fraction: f64,
+    pub engine_capacity_rejection_fraction: f64,
+    pub engine_submitted: u64,
+    pub catalog_rejection_fraction: f64,
     pub queue_wait_samples: u64,
     pub average_completed_rows: Option<f64>,
     pub average_completed_bytes: Option<f64>,
     pub completed_slot_consumer_wait_fraction: Option<f64>,
+    pub metadata_share: f64,
     pub rates: Rates,
     pub latencies: Latencies,
     #[serde(skip)]
@@ -187,11 +281,40 @@ impl WorkloadWindow {
         {
             return None;
         }
-        let a = first.counters;
-        let b = last.counters;
+        let a = aggregate_counters(first);
+        let b = aggregate_counters(last);
         let submitted = b.submitted.checked_sub(a.submitted)?;
         let completed = b.completed.checked_sub(a.completed)?;
+        let data_completed = last
+            .counters
+            .completed
+            .checked_sub(first.counters.completed)?;
+        let metadata_submitted = last
+            .metadata
+            .submitted
+            .checked_sub(first.metadata.submitted)?;
         let capacity_rejected = b.capacity_rejected.checked_sub(a.capacity_rejected)?;
+        let ingress_rejected = b
+            .ingress_query_rejected
+            .checked_sub(a.ingress_query_rejected)?;
+        let catalog_busy = b
+            .catalog_busy_rejected
+            .checked_sub(a.catalog_busy_rejected)?;
+        let catalog_unavailable = b
+            .catalog_unavailable_rejected
+            .checked_sub(a.catalog_unavailable_rejected)?;
+        let catalog_rejected = catalog_busy.saturating_add(catalog_unavailable);
+        let engine_submitted = submitted
+            .saturating_sub(ingress_rejected)
+            .saturating_sub(catalog_rejected);
+        let engine_rejected = capacity_rejected.saturating_sub(ingress_rejected);
+        let fraction = |count: u64, total: u64| {
+            if total == 0 {
+                0.0
+            } else {
+                (count as f64 / total as f64).min(1.0)
+            }
+        };
         let completed_rows = b.completed_rows.checked_sub(a.completed_rows)?;
         let completed_bytes = b.completed_bytes.checked_sub(a.completed_bytes)?;
         let mut mix = [0; 32];
@@ -204,6 +327,12 @@ impl WorkloadWindow {
             slot: delta(&first.timing.slot_duration, &last.timing.slot_duration)?,
             execution: delta(&first.timing.execution, &last.timing.execution)?,
             first_batch: delta(&first.timing.first_batch, &last.timing.first_batch)?,
+            metadata_admission: delta(
+                &first.metadata.admission_wait,
+                &last.metadata.admission_wait,
+            )?,
+            metadata_queue: delta(&first.metadata.queue_wait, &last.metadata.queue_wait)?,
+            metadata_slot: delta(&first.metadata.slot_duration, &last.metadata.slot_duration)?,
         };
         let seconds = elapsed.as_secs_f64();
         let rate = |count: u64| count as f64 / seconds;
@@ -213,22 +342,32 @@ impl WorkloadWindow {
             + b_slots.delivery_wait.checked_sub(a_slots.delivery_wait)? as f64;
         let active = wait
             + b_slots.planning.checked_sub(a_slots.planning)? as f64
-            + b_slots.execution.checked_sub(a_slots.execution)? as f64;
+            + b_slots.execution.checked_sub(a_slots.execution)? as f64
+            + last
+                .metadata
+                .slot_duration
+                .sum_micros
+                .checked_sub(first.metadata.slot_duration.sum_micros)? as f64;
         Some(Self {
             submitted,
             completed,
             capacity_rejected,
-            capacity_rejection_fraction: if submitted > 0 {
-                (capacity_rejected as f64 / submitted as f64).min(1.0)
-            } else {
-                0.0
-            },
+            capacity_rejection_fraction: fraction(capacity_rejected, submitted),
+            ingress_rejected,
+            ingress_rejection_fraction: fraction(ingress_rejected, submitted),
+            engine_capacity_rejection_fraction: fraction(engine_rejected, engine_submitted),
+            engine_submitted,
+            catalog_rejection_fraction: fraction(
+                catalog_rejected,
+                submitted.saturating_sub(ingress_rejected),
+            ),
             queue_wait_samples: histograms.queue_samples(),
-            average_completed_rows: (completed > 0)
-                .then_some(completed_rows as f64 / completed as f64),
-            average_completed_bytes: (completed > 0)
-                .then_some(completed_bytes as f64 / completed as f64),
+            average_completed_rows: (data_completed > 0)
+                .then_some(completed_rows as f64 / data_completed as f64),
+            average_completed_bytes: (data_completed > 0)
+                .then_some(completed_bytes as f64 / data_completed as f64),
             completed_slot_consumer_wait_fraction: (active > 0.0).then(|| wait / active),
+            metadata_share: fraction(metadata_submitted, submitted),
             rates: Rates {
                 submitted_per_second: rate(submitted),
                 admitted_per_second: rate(b.admitted.checked_sub(a.admitted)?),
@@ -239,7 +378,39 @@ impl WorkloadWindow {
                 unavailable_rejected_per_second: rate(
                     b.unavailable_rejected.checked_sub(a.unavailable_rejected)?,
                 ),
+                ingress_query_rejected_per_second: rate(ingress_rejected),
+                ingress_cursor_rejected_per_second: rate(
+                    b.ingress_cursor_rejected
+                        .checked_sub(a.ingress_cursor_rejected)?,
+                ),
+                ingress_other_rejected_per_second: rate(
+                    b.ingress_other_rejected
+                        .checked_sub(a.ingress_other_rejected)?,
+                ),
                 rows_per_second: rate(b.rows.checked_sub(a.rows)?),
+                catalog_busy_rejected_per_second: rate(catalog_busy),
+                catalog_unavailable_rejected_per_second: rate(catalog_unavailable),
+                metadata_submitted_per_second: rate(metadata_submitted),
+                metadata_admitted_per_second: rate(
+                    last.metadata
+                        .admitted
+                        .checked_sub(first.metadata.admitted)?,
+                ),
+                metadata_completed_per_second: rate(
+                    last.metadata
+                        .completed
+                        .checked_sub(first.metadata.completed)?,
+                ),
+                metadata_capacity_rejected_per_second: rate(
+                    last.metadata
+                        .capacity_rejected
+                        .checked_sub(first.metadata.capacity_rejected)?,
+                ),
+                metadata_unavailable_rejected_per_second: rate(
+                    last.metadata
+                        .unavailable_rejected
+                        .checked_sub(first.metadata.unavailable_rejected)?,
+                ),
                 batches_per_second: rate(b.batches.checked_sub(a.batches)?),
                 arrow_bytes_per_second: rate(b.arrow_bytes.checked_sub(a.arrow_bytes)?),
             },
@@ -255,20 +426,34 @@ impl WorkloadWindow {
                 .latencies
                 .queue_wait_p95_ms
                 .is_some_and(|p95| p95 >= policy.queue_wait_target_ms as f64))
-            || (self.submitted >= policy.minimum_observations
-                && self.capacity_rejection_fraction >= policy.rejection_fraction)
+            || (self.engine_submitted >= policy.minimum_observations
+                && self.engine_capacity_rejection_fraction >= policy.rejection_fraction)
+    }
+
+    pub fn ingress_demand_exceeds_target(&self, policy: ScalingPolicy) -> bool {
+        self.submitted >= policy.minimum_observations
+            && self.ingress_rejection_fraction >= policy.rejection_fraction
+    }
+
+    pub fn catalog_demand_exceeds_target(&self, policy: ScalingPolicy) -> bool {
+        self.submitted.saturating_sub(self.ingress_rejected) >= policy.minimum_observations
+            && self.catalog_rejection_fraction >= policy.rejection_fraction
     }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct SizeBaseline {
     pub engines: usize,
+    #[serde(default)]
+    pub signature: String,
     completed: u64,
     submitted_per_second: f64,
     completed_per_second: f64,
     average_completed_rows: Option<f64>,
     average_completed_bytes: Option<f64>,
     mix: [u64; 32],
+    #[serde(default)]
+    metadata_share: f64,
     pub demand: bool,
     measured_at_seconds: u64,
 }
@@ -278,15 +463,17 @@ impl SizeBaseline {
         now_seconds().saturating_sub(self.measured_at_seconds) <= policy.baseline_max_age_seconds
     }
 
-    pub fn new(engines: usize, workload: &WorkloadWindow, demand: bool) -> Self {
+    pub fn new(engines: usize, workload: &WorkloadWindow, demand: bool, signature: String) -> Self {
         Self {
             engines,
+            signature,
             completed: workload.completed,
             submitted_per_second: workload.rates.submitted_per_second,
             completed_per_second: workload.rates.completed_per_second,
             average_completed_rows: workload.average_completed_rows,
             average_completed_bytes: workload.average_completed_bytes,
             mix: workload.mix,
+            metadata_share: workload.metadata_share,
             demand,
             measured_at_seconds: now_seconds(),
         }
@@ -381,6 +568,7 @@ pub(super) fn marginal(
     if !report
         .workload_mix_distance
         .is_some_and(|distance| distance <= policy.workload_tolerance)
+        || (old.metadata_share - current.metadata_share).abs() > policy.workload_tolerance
         || !comparable(
             old.submitted_per_second,
             current.rates.submitted_per_second,
@@ -438,6 +626,7 @@ mod tests {
             timing,
             active_slots: SlotLoad::default(),
             latency_bounds_micros: LATENCY_BOUNDS_MICROS,
+            metadata: Default::default(),
         }
     }
 
@@ -457,7 +646,7 @@ mod tests {
         assert_eq!(old.rates.completed_per_second, 8.0);
         assert_eq!(old.completed_slot_consumer_wait_fraction, Some(0.75));
         assert!(old.demand_exceeds_target(policy));
-        let baseline = SizeBaseline::new(2, &old, true);
+        let baseline = SizeBaseline::new(2, &old, true, "test".into());
         let baseline: SizeBaseline =
             serde_json::from_slice(&serde_json::to_vec(&baseline).unwrap()).unwrap();
         let weak = marginal(Some(&baseline), Some(&window(90, 0)), 4, true, true, policy);

@@ -1,3 +1,8 @@
+//! RabbitMQ-backed FIFO admission turns.
+//!
+//! The broker orders pending tickets; the local pool owns executable queries and
+//! resource reservations. Broker session loss invalidates its outstanding turns.
+
 use std::{
     collections::VecDeque,
     sync::Arc,
@@ -23,6 +28,7 @@ use uuid::Uuid;
 
 use super::{AdmissionQueue, QueueError, QueueTurn};
 
+/// RabbitMQ admission provider endpoint and operation timeout.
 #[derive(Clone)]
 pub struct RabbitMqConfig {
     url: Url,
@@ -30,6 +36,8 @@ pub struct RabbitMqConfig {
 }
 
 impl RabbitMqConfig {
+    /// Validate an AMQP(S) URL and positive timeout, adding a default heartbeat
+    /// when the connection URL does not specify one.
     pub fn new(url: &str, timeout: Duration) -> Result<Self> {
         let mut url = Url::parse(url).context("invalid PROBE_RABBITMQ_URL")?;
         ensure!(
@@ -232,9 +240,11 @@ impl Session {
         let disconnected = CancellationToken::new();
         let consumer_task = AbortOnDropHandle::new(tokio::spawn(run_consumer(
             connection,
-            publisher.clone(),
-            queue.clone(),
-            consumer,
+            BrokerQueue {
+                publisher: publisher.clone(),
+                queue: queue.clone(),
+                consumer,
+            },
             receiver,
             changed.clone(),
             disconnected.clone(),
@@ -251,11 +261,15 @@ impl Session {
     }
 }
 
-async fn run_consumer(
-    connection: Connection,
+struct BrokerQueue {
     publisher: Channel,
     queue: ShortString,
     consumer: Consumer,
+}
+
+async fn run_consumer(
+    connection: Connection,
+    broker: BrokerQueue,
     submissions: mpsc::Receiver<Submission>,
     changed: Arc<Notify>,
     disconnected: CancellationToken,
@@ -283,7 +297,7 @@ async fn run_consumer(
                 }
             }
         } => {}
-        _ = dispatch(publisher, queue, consumer, submissions, changed, &disconnected, timeout) => {}
+        _ = dispatch(broker, submissions, changed, &disconnected, timeout) => {}
     }
     disconnected.cancel();
     let _ = tokio::time::timeout(
@@ -303,14 +317,17 @@ struct ActiveDelivery {
 }
 
 async fn dispatch(
-    publisher: Channel,
-    queue: ShortString,
-    mut consumer: Consumer,
+    broker: BrokerQueue,
     mut submissions: mpsc::Receiver<Submission>,
     changed: Arc<Notify>,
     disconnected: &CancellationToken,
     timeout: Duration,
 ) {
+    let BrokerQueue {
+        publisher,
+        queue,
+        mut consumer,
+    } = broker;
     let mut waiting = VecDeque::<WaitingDelivery>::new();
     let mut active: Option<ActiveDelivery> = None;
     loop {

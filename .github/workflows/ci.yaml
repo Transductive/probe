@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Check Release Version
         run: |
           python3 - <<'PY'
@@ -29,6 +29,35 @@ jobs:
           PY
       - name: Format and Test Rust Configurations
         run: docker build --progress plain --target test -f infrastructure/Dockerfile .
+      - name: Strict Clippy
+        run: docker build --progress plain --target lint -f infrastructure/Dockerfile .
+      - name: Validate Rust Documentation
+        run: docker build --progress plain --output=type=cacheonly --target docs -f infrastructure/Dockerfile .
+      - name: Type Check React Console
+        run: docker build --progress plain --target ui-check -f infrastructure/Dockerfile .
+      - name: Validate Compose
+        run: docker compose -f infrastructure/compose.yaml -f infrastructure/compose.observability.yaml -f infrastructure/compose.rabbitmq.yaml config --quiet
+
+  security:
+    name: Dependencies, Secrets and Workflow Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+      - name: Audit Rust Dependencies
+        run: mise exec github:rustsec/rustsec@cargo-audit-v0.23.0 -- cargo audit
+      - name: Audit Frontend Dependencies
+        working-directory: web
+        run: |
+          pnpm audit --prod
+          pnpm audit
+      - name: Scan Git History for Secrets
+        run: mise exec aqua:gitleaks/gitleaks@8.30.1 -- gitleaks git --redact --no-banner .
+      - name: Validate Workflows
+        run: mise exec aqua:rhysd/actionlint@1.7.12 -- actionlint
 
   integration:
     name: Release Build and Integration Tests
@@ -36,24 +65,48 @@ jobs:
     timeout-minutes: 60
     env:
       PROBE_SMOKE_IMAGE: probe-ci:local
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://collector:4317
+      PROBE_SMOKE_TEMPO_URL: http://tempo:3200
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
       - name: Build Release Executable and React Console
         run: docker build --progress plain --build-arg PROBE_BUILD_JOBS=2 -f infrastructure/Dockerfile -t "$PROBE_SMOKE_IMAGE" .
+      - name: Scan Release Image
+        run: mise exec aqua:aquasecurity/trivy@0.77.0 -- trivy image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 "$PROBE_SMOKE_IMAGE"
+      - name: Generate Release SBOM
+        run: mise exec aqua:aquasecurity/trivy@0.77.0 -- trivy image --format cyclonedx --output probe-sbom.cdx.json "$PROBE_SMOKE_IMAGE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: probe-sbom
+          path: probe-sbom.cdx.json
+          if-no-files-found: error
       - name: RabbitMQ Admission Regression
         run: node infrastructure/smoke/rabbitmq.mjs "$PROBE_SMOKE_IMAGE"
+      - name: Ingress Backpressure and Graceful Drain Regression
+        run: node infrastructure/smoke/ingress.mjs "$PROBE_SMOKE_IMAGE"
       - name: Build Iceberg Fixture
         run: docker compose -f infrastructure/smoke/compose.yaml build bootstrap seed
       - name: Start Polaris, RustFS and Probe
-        run: docker compose -f infrastructure/smoke/compose.yaml up -d --no-build probe
+        run: docker compose -f infrastructure/smoke/compose.yaml --profile tracing --profile glue up -d --no-build tempo collector glue probe
       - name: Verify Iceberg Reads Across All Transports
         run: docker compose -f infrastructure/smoke/compose.yaml run --rm --no-deps smoke
+      - name: Verify Storage Cancellation and Outage Recovery
+        run: |
+          set -euo pipefail
+          compose=(docker compose -f infrastructure/smoke/compose.yaml)
+          tickets=$("${compose[@]}" run -T --rm --no-deps smoke prepare-outage | tail -n 1)
+          "${compose[@]}" pause rustfs
+          trap '"${compose[@]}" unpause rustfs || true' EXIT
+          "${compose[@]}" run -T --rm --no-deps -e "PROBE_SMOKE_OUTAGE_TICKETS=$tickets" smoke verify-outage
+          "${compose[@]}" unpause rustfs
+          trap - EXIT
+          "${compose[@]}" run -T --rm --no-deps smoke verify-recovery
+      - name: Verify Glue Catalog and S3 Reads
+        run: docker compose -f infrastructure/smoke/compose.yaml --profile glue run -T --rm --no-deps smoke verify-glue
       - name: Fixture Logs on Failure
         if: failure()
-        run: docker compose -f infrastructure/smoke/compose.yaml logs --tail 100
+        run: docker compose -f infrastructure/smoke/compose.yaml --profile tracing --profile glue logs --tail 100
       - name: Stop Disposable Iceberg Fixture
         if: always()
-        run: docker compose -f infrastructure/smoke/compose.yaml down --volumes
+        run: docker compose -f infrastructure/smoke/compose.yaml --profile tracing --profile glue down --volumes

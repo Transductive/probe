@@ -1,9 +1,11 @@
+//! HTTP catalog discovery and management routes backed by the catalog service port.
+
 use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{delete, get},
 };
 use serde_json::json;
 
@@ -14,6 +16,7 @@ use super::{IngressState, http_error};
 pub(super) fn router() -> Router<IngressState> {
     Router::new()
         .route("/v1/catalogs", get(catalogs).post(add_catalog))
+        .route("/v1/catalogs/{catalog}", delete(remove_catalog))
         .route(
             "/v1/catalogs/{catalog}/databases",
             get(databases).post(add_database),
@@ -22,6 +25,16 @@ pub(super) fn router() -> Router<IngressState> {
             "/v1/catalogs/{catalog}/databases/{database}/tables",
             get(tables).post(add_table),
         )
+}
+
+async fn remove_catalog(
+    State(state): State<IngressState>,
+    Path(catalog): Path<String>,
+) -> Response {
+    match state.catalogs.remove_catalog(&catalog).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => http_error(error),
+    }
 }
 
 async fn catalogs(State(state): State<IngressState>) -> Response {

@@ -1,7 +1,10 @@
 [package]
 name = "probe"
-version = "0.0.1"
+version = "0.0.1-alpha"
 edition = "2024"
+description = "Read-only Apache Iceberg query service powered by Apache DataFusion"
+license = "Apache-2.0"
+repository = "https://github.com/Transductive/probe"
 publish = false
 
 [features]
@@ -9,8 +12,9 @@ default = ["embedded"]
 embedded = [
     "dep:datafusion", "dep:iceberg", "dep:iceberg-catalog-glue",
     "dep:iceberg-catalog-rest", "dep:iceberg-datafusion", "dep:iceberg-storage-opendal",
-    "dep:lapin", "dep:libc", "dep:opentelemetry", "dep:opentelemetry-appender-tracing",
+    "dep:lapin", "dep:libc", "dep:opentelemetry-appender-tracing",
     "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-subscriber",
+    "dep:opendal", "dep:typetag",
     "uuid/v4", "dep:windows-sys", "monitor",
 ]
 monitor = ["dep:reqwest"]
@@ -23,35 +27,40 @@ required-features = ["embedded"]
 [dependencies]
 anyhow = "1"
 async-graphql = { version = "7", default-features = false }
-async-graphql-axum = "7"
 async-trait = "0.1"
 async-stream = "0.3"
 arrow = { version = "58.4", default-features = false, features = ["ipc", "json"] }
 arrow-flight = "58.4"
-axum = { version = "0.8", features = ["http2"] }
+arrow-select = "58.4"
+axum = { version = "0.8", features = ["http2", "ws"] }
 bytes = "1"
 datafusion = { version = "54", optional = true }
 futures = "0.3"
+http-body-util = "0.1"
 iceberg = { version = "0.11", optional = true }
 iceberg-catalog-glue = { version = "0.11", optional = true }
 iceberg-catalog-rest = { version = "0.11", optional = true }
 iceberg-datafusion = { version = "0.11", optional = true }
 iceberg-storage-opendal = { version = "0.11", optional = true, default-features = false, features = ["opendal-s3", "opendal-fs"] }
 lapin = { version = "4.13", optional = true, features = ["rustls-native-certs"] }
-opentelemetry = { version = "0.33", optional = true }
+opentelemetry = "0.33"
 opentelemetry-appender-tracing = { version = "0.33", optional = true }
 opentelemetry_sdk = { version = "0.33", optional = true }
-opentelemetry-otlp = { version = "0.33", optional = true, default-features = false, features = ["grpc-tonic", "metrics", "logs"] }
+opentelemetry-otlp = { version = "0.33", optional = true, default-features = false, features = ["grpc-tonic", "metrics", "logs", "trace"] }
+opendal = { version = "0.58", optional = true, default-features = false }
 percent-encoding = "2"
+prost = "0.14"
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tonic = "0.14"
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter"] }
+typetag = { version = "0.2", optional = true }
 url = "2"
 uuid = { version = "1", features = ["serde"] }
 
@@ -59,11 +68,10 @@ uuid = { version = "1", features = ["serde"] }
 libc = { version = "0.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tokio-tungstenite = "0.29"
-tower = { version = "0.5", features = ["util"] }
 
 [profile.dev]
 debug = 0

@@ -1,8 +1,14 @@
+//! Executable configuration mapping for environment variables and boot files.
+//!
+//! Builds the local backend, ingress, and monitor configuration together before
+//! starting any listeners.
+
 use std::{net::SocketAddr, time::Duration};
 
 use anyhow::Result;
 use probe::{
-    ingress::{AdminConfig, BackendMonitor, ListenerConfig, ScalingPolicy},
+    ingress::{AdminConfig, BackendMonitor, IngressLimits, ListenerConfig, ScalingPolicy},
+    limits::ResultLimits,
     local::{
         AdmissionConfig, AdmissionQueueConfig, BackendResourceThresholds, CatalogPaths,
         DataFusionConfig, EngineResources, LocalConfig, Policy, QueryLimits, RabbitMqConfig,
@@ -13,6 +19,8 @@ use probe::{
 pub struct Settings {
     pub local: LocalConfig,
     pub admin: AdminConfig,
+    pub ingress_limits: IngressLimits,
+    pub websocket_origins: String,
     pub backend_monitor: BackendMonitor,
     pub listeners: ListenerConfig,
     pub drain_timeout: Duration,
@@ -39,14 +47,15 @@ impl Settings {
             "least_used" => Policy::LeastUsed,
             _ => anyhow::bail!("PROBE_POOL_POLICY must be round_robin or least_used"),
         };
-        let saturation_policy = match env("PROBE_SATURATION_POLICY", "queue".to_owned())?.as_str() {
-            "queue" => SaturationPolicy::Queue,
-            "reject" => SaturationPolicy::Reject,
-            "queue_with_deadline" => SaturationPolicy::QueueWithDeadline,
-            _ => anyhow::bail!(
-                "PROBE_SATURATION_POLICY must be queue, reject, or queue_with_deadline"
-            ),
-        };
+        let saturation_policy =
+            match env("PROBE_SATURATION_POLICY", "queue_with_deadline".to_owned())?.as_str() {
+                "queue" => SaturationPolicy::Queue,
+                "reject" => SaturationPolicy::Reject,
+                "queue_with_deadline" => SaturationPolicy::QueueWithDeadline,
+                _ => anyhow::bail!(
+                    "PROBE_SATURATION_POLICY must be queue, reject, or queue_with_deadline"
+                ),
+            };
         let defaults = AdmissionConfig::default();
         let queue = match env("PROBE_ADMISSION_QUEUE_BACKEND", "memory".to_owned())?.as_str() {
             "memory" => AdmissionQueueConfig::Memory,
@@ -65,6 +74,10 @@ impl Settings {
                 defaults.concurrency_per_engine,
             )?,
             queue_capacity: env("PROBE_QUEUE_CAPACITY", defaults.queue_capacity)?,
+            client_queue_capacity: env(
+                "PROBE_CLIENT_QUEUE_CAPACITY",
+                defaults.client_queue_capacity,
+            )?,
             queue,
             saturation_policy,
             queue_deadline: Duration::from_millis(env("PROBE_QUEUE_DEADLINE_MS", 30_000_u64)?),
@@ -97,6 +110,18 @@ impl Settings {
                     .map(Into::into),
                 limit_bytes: Some(env("PROBE_ENGINE_SPILL_LIMIT_BYTES", 0_u64)?)
                     .filter(|limit| *limit > 0),
+                pool_limit_bytes: env(
+                    "PROBE_POOL_SPILL_LIMIT_BYTES",
+                    defaults.spill.pool_limit_bytes,
+                )?,
+                admission_threshold: env(
+                    "PROBE_POOL_SPILL_THRESHOLD",
+                    defaults.spill.admission_threshold,
+                )?,
+                minimum_free_bytes: env(
+                    "PROBE_SPILL_MIN_FREE_BYTES",
+                    defaults.spill.minimum_free_bytes,
+                )?,
             },
             query_limits: QueryLimits {
                 execution: Duration::from_millis(env("PROBE_EXECUTION_TIMEOUT_MS", 120_000_u64)?),
@@ -122,6 +147,47 @@ impl Settings {
         )?;
         catalogs.operations.timeout =
             Duration::from_millis(env("PROBE_CATALOG_TIMEOUT_MS", 30_000_u64)?);
+        catalogs.operations.max_catalogs =
+            env("PROBE_CATALOG_MAX_COUNT", catalogs.operations.max_catalogs)?;
+        catalogs.operations.max_registry_bytes = env(
+            "PROBE_CATALOG_MAX_REGISTRY_BYTES",
+            catalogs.operations.max_registry_bytes,
+        )?;
+        catalogs.operations.circuit.enabled = env("PROBE_CATALOG_BREAKER_ENABLED", true)?;
+        catalogs.operations.circuit.failure_threshold =
+            env("PROBE_CATALOG_BREAKER_FAILURES", 3_usize)?;
+        catalogs.operations.circuit.cooldown =
+            Duration::from_millis(env("PROBE_CATALOG_BREAKER_COOLDOWN_MS", 30_000_u64)?);
+        catalogs.operations.circuit.call_timeout =
+            Duration::from_millis(env("PROBE_CATALOG_CALL_TIMEOUT_MS", 10_000_u64)?);
+        catalogs.operations.circuit.max_in_flight =
+            env("PROBE_CATALOG_MAX_INFLIGHT_PER_CATALOG", 4_usize)?;
+        catalogs.operations.fail_fast_boot = env("PROBE_CATALOG_FAIL_FAST_BOOT", false)?;
+        catalogs.operations.reconnect_interval =
+            Duration::from_millis(env("PROBE_CATALOG_RECONNECT_MS", 5000_u64)?);
+        let storage = &mut catalogs.operations.storage;
+        storage.pool_limit = env("PROBE_STORAGE_POOL_IO_LIMIT", storage.pool_limit)?;
+        storage.engine_limit = env("PROBE_STORAGE_ENGINE_IO_LIMIT", storage.engine_limit)?;
+        storage.manifest_concurrency = env(
+            "PROBE_ICEBERG_MANIFEST_CONCURRENCY",
+            storage.manifest_concurrency,
+        )?;
+        storage.file_concurrency = env("PROBE_ICEBERG_FILE_CONCURRENCY", storage.file_concurrency)?;
+        storage.range_concurrency =
+            env("PROBE_ICEBERG_RANGE_CONCURRENCY", storage.range_concurrency)?;
+        storage.circuit.enabled = env("PROBE_STORAGE_BREAKER_ENABLED", true)?;
+        storage.circuit.failure_threshold = env(
+            "PROBE_STORAGE_BREAKER_FAILURES",
+            storage.circuit.failure_threshold,
+        )?;
+        storage.circuit.cooldown =
+            Duration::from_millis(env("PROBE_STORAGE_BREAKER_COOLDOWN_MS", 30_000_u64)?);
+        storage.circuit.call_timeout =
+            Duration::from_millis(env("PROBE_STORAGE_CALL_TIMEOUT_MS", 10_000_u64)?);
+        storage.circuit.max_in_flight = env(
+            "PROBE_STORAGE_CATALOG_IO_LIMIT",
+            storage.circuit.max_in_flight,
+        )?;
 
         Ok(Self {
             local: LocalConfig {
@@ -139,8 +205,86 @@ impl Settings {
                 cursor_capacity: env("PROBE_CURSOR_CAPACITY", 128_usize)?,
                 inline_rows: env("PROBE_INLINE_ROWS", 1000_usize)?,
                 inline_bytes: env("PROBE_INLINE_BYTES", 1024 * 1024_usize)?,
+                history: probe::local::HistoryConfig {
+                    capacity: env("PROBE_QUERY_HISTORY_CAPACITY", 128_usize)?,
+                    ttl: Some(Duration::from_secs(env(
+                        "PROBE_QUERY_HISTORY_TTL_SECONDS",
+                        3600_u64,
+                    )?))
+                    .filter(|ttl| !ttl.is_zero()),
+                },
+                result_limits: ResultLimits {
+                    total_bytes: env(
+                        "PROBE_RESULT_BUDGET_BYTES",
+                        ResultLimits::default().total_bytes,
+                    )?,
+                    batch_bytes: env("PROBE_MAX_BATCH_BYTES", ResultLimits::default().batch_bytes)?,
+                    cursor_bytes: env(
+                        "PROBE_MAX_CURSOR_BYTES",
+                        ResultLimits::default().cursor_bytes,
+                    )?,
+                    encoded_bytes: env(
+                        "PROBE_MAX_ENCODED_BYTES",
+                        ResultLimits::default().encoded_bytes,
+                    )?,
+                },
             },
             admin,
+            ingress_limits: IngressLimits {
+                requests: env(
+                    "PROBE_MAX_INGRESS_REQUESTS",
+                    IngressLimits::default().requests,
+                )?,
+                cursor_requests: env(
+                    "PROBE_MAX_CURSOR_REQUESTS",
+                    IngressLimits::default().cursor_requests,
+                )?,
+                admin_requests: env(
+                    "PROBE_MAX_ADMIN_REQUESTS",
+                    IngressLimits::default().admin_requests,
+                )?,
+                ui_requests: env(
+                    "PROBE_MAX_UI_REQUESTS",
+                    IngressLimits::default().ui_requests,
+                )?,
+                event_streams: env(
+                    "PROBE_MAX_EVENT_STREAMS",
+                    IngressLimits::default().event_streams,
+                )?,
+                delivery_idle: Duration::from_millis(env(
+                    "PROBE_STREAM_IDLE_TIMEOUT_MS",
+                    30_000_u64,
+                )?),
+                request_body_timeout: Duration::from_millis(env(
+                    "PROBE_REQUEST_BODY_TIMEOUT_MS",
+                    30_000_u64,
+                )?),
+                http_connections: env(
+                    "PROBE_MAX_HTTP_CONNECTIONS",
+                    IngressLimits::default().http_connections,
+                )?,
+                flight_connections: env(
+                    "PROBE_MAX_FLIGHT_CONNECTIONS",
+                    IngressLimits::default().flight_connections,
+                )?,
+                connection_header_timeout: Duration::from_millis(env(
+                    "PROBE_CONNECTION_HEADER_TIMEOUT_MS",
+                    10_000_u64,
+                )?),
+                connection_idle_timeout: Duration::from_millis(env(
+                    "PROBE_CONNECTION_IDLE_TIMEOUT_MS",
+                    60_000_u64,
+                )?),
+                websocket_connections: env(
+                    "PROBE_MAX_WS_CONNECTIONS",
+                    IngressLimits::default().websocket_connections,
+                )?,
+                websocket_operations: env(
+                    "PROBE_MAX_WS_OPERATIONS",
+                    IngressLimits::default().websocket_operations,
+                )?,
+            },
+            websocket_origins: env("PROBE_WS_ALLOWED_ORIGINS", String::new())?,
             backend_monitor: BackendMonitor::new(
                 &env("PROBE_MONITOR_ENDPOINTS", String::new())?,
                 Duration::from_millis(env("PROBE_MONITOR_INTERVAL_MS", 5_000_u64)?),

@@ -8,7 +8,30 @@ const fetcher = createGraphiQLFetcher({
   url: "/graphql",
   subscriptionUrl: `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/graphql`,
 });
-const defaultQuery = `query ReadQuery {\n  sql(catalog: "local", database: "public", sql: "SELECT 42 AS answer") {\n    queryId\n    engineUuid\n    backendUuid\n    columns { name dataType nullable }\n    rows\n    cursorUrl\n    flightTicket\n  }\n}\n\n# Select this operation to stream native batch boundaries as JSON rows.\nsubscription StreamBatches {\n  sqlBatches(catalog: "local", database: "public", sql: "SELECT n FROM generate_series(1, 20000) AS t(n)") {\n    queryId\n    engineUuid\n    backendUuid\n    columns { name dataType nullable }\n    rows\n  }\n}`;
+const defaultQuery = `query ReadQuery {
+  sql(catalog: "local", database: "public", sql: "SELECT 42 AS answer") {
+    ...Result
+  }
+}
+
+fragment Result on ResultEnvelope {
+  queryId
+  engineUuid
+  backendUuid
+  columns { name dataType nullable }
+  rows
+  cursorUrl
+  flightTicket
+}
+
+# To stream batches, replace the document above with this subscription.
+# subscription StreamBatches {
+#   sqlBatches(catalog: "local", database: "public", sql: "SELECT n FROM generate_series(1, 20000) AS t(n)") {
+#     queryId
+#     columns { name dataType nullable }
+#     rows
+#   }
+# }`;
 
 export default function GraphqlDocs() {
   return (
@@ -20,7 +43,7 @@ export default function GraphqlDocs() {
           </a>
           <h1>GraphQL</h1>
           <p>
-            HTTP queries and WebSocket batch subscriptions ·{" "}
+            One SQL operation per document, with an optional fragment. HTTP queries and WebSocket batch subscriptions ·{" "}
             <code>graphql-transport-ws</code>.
           </p>
         </div>

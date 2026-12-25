@@ -447,6 +447,12 @@
   scrollbar-color: #415667 transparent;
 }
 
+.tree-delivery-tiles {
+  justify-content: center;
+  flex-wrap: wrap;
+  margin: 6px 0;
+}
+
 .tree-results {
   display: flex;
   align-items: center;
@@ -776,6 +782,35 @@
   max-height: 320px;
   overflow-y: auto;
 }
+.query-profile-total {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  margin-bottom: 12px;
+  background: #19242e;
+}
+.query-inspector-section h4 {
+  font-size: 12px;
+  margin: 12px 0 6px;
+}
+.query-profile-operator {
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  margin: 7px 0;
+  padding: 9px;
+  background: #19242e;
+  overflow-wrap: anywhere;
+}
+.query-profile-operator summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+}
+.query-profile-operator[open] summary { margin-bottom: 9px; }
+.query-profile-operator summary small { font-weight: 400; margin-left: 6px; }
 .query-inspector-timeline {
   list-style: none;
   margin: 0;

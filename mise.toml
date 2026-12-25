@@ -1,0 +1,85 @@
+[tools]
+rust = "1.100.1"
+node = "24.24.0"
+pnpm = "11.25.0"
+
+[tasks.build]
+description = "Build the Probe release image and React console"
+dir = "infrastructure"
+run = "docker compose -f compose.yaml build --build-arg PROBE_BUILD_JOBS=2 probe"
+
+[tasks.test]
+description = "Run all Rust test configurations in the build container"
+run = "docker build --progress plain --output=type=cacheonly --target test -f infrastructure/Dockerfile ."
+
+[tasks."bench:pool"]
+description = "Compare engine pool sizes against a disposable Polaris and RustFS fixture"
+depends = ["build"]
+run = "node infrastructure/bench/pool.mjs"
+
+[tasks."lint:rust"]
+description = "Check Rust formatting and run Clippy"
+run = "docker build --progress plain --output=type=cacheonly --target lint -f infrastructure/Dockerfile ."
+
+[tasks."lint:web"]
+description = "Type-check the React console"
+run = "docker build --progress plain --output=type=cacheonly --target ui-check -f infrastructure/Dockerfile ."
+
+[tasks.docs]
+description = "Generate Rust API and implementation documentation in target/rustdoc"
+run = "docker build --progress plain --output=type=local,dest=target/rustdoc --target docs -f infrastructure/Dockerfile ."
+
+[tasks."lint:docs"]
+description = "Check Rust documentation and public API coverage"
+run = "docker build --progress plain --output=type=cacheonly --target docs -f infrastructure/Dockerfile ."
+
+[tasks."compose:config"]
+description = "Validate the combined Compose configuration"
+dir = "infrastructure"
+run = "docker compose -f compose.yaml -f compose.observability.yaml -f compose.rabbitmq.yaml config --quiet"
+
+[tasks.lint]
+description = "Check Rust, Rustdoc, TypeScript, and Compose configuration"
+depends = ["lint:rust", "lint:docs", "lint:web", "compose:config"]
+
+[tasks.up]
+alias = ["docker:up"]
+description = "Start Probe with the in-memory admission queue"
+dir = "infrastructure"
+depends = ["build"]
+run = "docker compose -f compose.yaml up -d --no-build --remove-orphans"
+
+[tasks."up:observability"]
+description = "Start Probe with Prometheus, Loki, Tempo, and Grafana"
+dir = "infrastructure"
+depends = ["build"]
+run = "docker compose -f compose.yaml -f compose.observability.yaml up -d --no-build --remove-orphans"
+
+[tasks."up:rabbitmq"]
+description = "Start Probe with RabbitMQ admission"
+dir = "infrastructure"
+depends = ["build"]
+run = "docker compose -f compose.yaml -f compose.rabbitmq.yaml up -d --no-build --remove-orphans"
+
+[tasks."up:full"]
+description = "Start Probe, RabbitMQ, and the observability stack"
+dir = "infrastructure"
+depends = ["build"]
+run = "docker compose -f compose.yaml -f compose.observability.yaml -f compose.rabbitmq.yaml up -d --no-build --remove-orphans"
+
+[tasks.down]
+alias = ["docker:down"]
+description = "Stop and remove the Probe stack, retaining its named volumes"
+dir = "infrastructure"
+run = "docker compose -f compose.yaml -f compose.observability.yaml -f compose.rabbitmq.yaml down --remove-orphans"
+
+[tasks.ps]
+description = "Show the running Probe stack"
+dir = "infrastructure"
+run = "docker compose -f compose.yaml -f compose.observability.yaml -f compose.rabbitmq.yaml ps"
+
+[tasks.logs]
+description = "Follow the Probe stack logs"
+dir = "infrastructure"
+raw = true
+run = "docker compose -f compose.yaml -f compose.observability.yaml -f compose.rabbitmq.yaml logs --tail 100 --follow"

@@ -1,3 +1,9 @@
+//! Periodic engine discovery and advisory scaling observations across replicas.
+//!
+//! Counter deltas and utilization samples are evaluated over a rolling window.
+//! Backend UUID changes invalidate a window, and resource-domain identities avoid
+//! counting shared host resources as independent replica capacity.
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
@@ -14,13 +20,17 @@ use url::Url;
 
 use super::scaling::{
     Histograms, Latencies, MarginalComparison, Rates, ScalingPolicy, SizeBaseline, WorkloadWindow,
-    marginal,
+    aggregate_counters, marginal,
 };
 use crate::contract::{EnginePoolLoad, EngineSaturationReason, WorkloadLoad};
 
 const HEADROOM_FRACTION: f64 = 0.85;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
+/// Collect backend snapshots and estimate fleet and local pool capacity needs.
+///
+/// This monitor only publishes recommendations. Each backend continues to own
+/// its own admission policy and engine lifecycle.
 pub struct BackendMonitor {
     client: Client,
     endpoints: Vec<Url>,
@@ -33,6 +43,12 @@ pub struct BackendMonitor {
 }
 
 impl BackendMonitor {
+    /// Configure monitored backend endpoints, observation windows, pool expansion
+    /// ceiling, scaling policy, and optional persisted comparison baselines.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid endpoints, intervals, limits, or scaling thresholds.
     pub fn new(
         endpoints: &str,
         interval: Duration,
@@ -79,6 +95,8 @@ impl BackendMonitor {
         })
     }
 
+    /// Poll configured endpoints until this future is cancelled.
+    /// An empty endpoint list returns immediately.
     pub async fn run(&self) {
         if self.endpoints.is_empty() {
             return;
@@ -99,25 +117,15 @@ impl BackendMonitor {
         let mut last_saved = None;
         loop {
             ticker.tick().await;
-            let samples: Vec<_> = stream::iter(0..self.endpoints.len())
+            let mut samples = stream::iter(0..self.endpoints.len())
                 .map(|index| async move {
                     let pool = self.poll(&self.endpoints[index]).await;
                     (index, pool, Instant::now())
                 })
-                .buffer_unordered(16)
-                .collect()
-                .await;
-            {
+                .buffer_unordered(16);
+            while let Some((index, sample, sampled_at)) = samples.next().await {
                 let mut targets = self.targets.lock().unwrap();
-                for (index, sample, sampled_at) in samples {
-                    targets[index].record(
-                        sample,
-                        sampled_at,
-                        self.window,
-                        self.interval,
-                        self.policy,
-                    );
-                }
+                targets[index].record(sample, sampled_at, self.window, self.interval, self.policy);
             }
             if last_saved.is_none_or(|at: Instant| at.elapsed() >= self.window)
                 && self.persist().await
@@ -127,6 +135,7 @@ impl BackendMonitor {
         }
     }
 
+    /// Persist available comparison baselines, returning whether a state file was written.
     pub async fn persist(&self) -> bool {
         let Some(path) = self.state_path.as_deref() else {
             return false;
@@ -155,6 +164,7 @@ impl BackendMonitor {
         }
         if let Err(error) = save_state(path, &saved).await {
             tracing::warn!(path = %path.display(), %error, "could not persist scaling baselines");
+            return false;
         }
         true
     }
@@ -200,12 +210,20 @@ impl BackendMonitor {
             };
             let unique = seen.insert(pool.backend_uuid);
             let statistics = target.statistics(self.window, self.policy);
+            let signature = baseline_signature(pool);
             let marginal = marginal(
-                target.comparison_baseline.as_ref(),
+                target
+                    .comparison_baseline
+                    .as_ref()
+                    .filter(|baseline| signature.as_ref() == Some(&baseline.signature)),
                 statistics.workload.as_ref(),
                 pool.engines.len(),
                 statistics.complete,
-                statistics.demand_exceeds_capacity && !statistics.consumer_limited,
+                statistics.demand_exceeds_capacity
+                    && !statistics.consumer_limited
+                    && !statistics.storage_limited
+                    && !statistics.ingress_limited
+                    && !statistics.catalog_limited,
                 self.policy,
             );
             let expansion = target.expansion(pool, self.engine_limit, &statistics, &marginal);
@@ -309,6 +327,21 @@ struct Target {
     comparison_baseline: Option<SizeBaseline>,
 }
 
+fn baseline_signature(pool: &EnginePoolLoad) -> Option<String> {
+    let fingerprint = pool.configuration_fingerprint.as_ref()?;
+    let domain = pool
+        .resources
+        .as_ref()
+        .and_then(|resources| resources.resource_domain.as_ref());
+    let capacity = pool
+        .capacity
+        .map(|capacity| (capacity.cpu_limit_cores, capacity.memory_limit_bytes));
+    Some(
+        serde_json::json!({"version":3,"fingerprint":fingerprint,"domain":domain,"capacity":capacity})
+            .to_string(),
+    )
+}
+
 struct Observation {
     at: Instant,
     queued: usize,
@@ -316,11 +349,19 @@ struct Observation {
     rejected: u64,
     pressured: bool,
     resource_pressured: bool,
+    storage_pressured: bool,
+    storage_waiting: usize,
+    storage_shared_waiting: usize,
+    storage_circuits_open: usize,
     throttled_fraction: Option<f64>,
     consumer_wait_slots: u64,
     active_slots: u64,
     workload: Option<WorkloadLoad>,
     headroom: Option<(f64, f64)>,
+    engine_memory_bytes: u64,
+    engine_overhead_bytes: u64,
+    engine_spill_bytes: u64,
+    spill_headroom_bytes: Option<u64>,
     usage: EngineUsage,
 }
 
@@ -330,6 +371,7 @@ struct EngineUsage {
     engine_cpu_used_cores: f64,
     engine_cpu_samples: usize,
     engine_memory_reserved_bytes: u64,
+    engine_spill_bytes: u64,
 }
 
 impl EngineUsage {
@@ -339,6 +381,9 @@ impl EngineUsage {
             self.engine_memory_reserved_bytes = self
                 .engine_memory_reserved_bytes
                 .saturating_add(engine.memory_reserved_bytes as u64);
+            self.engine_spill_bytes = self
+                .engine_spill_bytes
+                .saturating_add(engine.storage.spill_bytes);
             if let Some(cpu) = engine.cpu_utilization {
                 self.engine_cpu_used_cores += cpu * engine.cpu_threads as f64;
                 self.engine_cpu_samples += 1;
@@ -353,6 +398,7 @@ struct MeanEngineUsage {
     mean_engine_cpu_used_cores: f64,
     mean_engine_cpu_samples: f64,
     mean_engine_memory_reserved_bytes: f64,
+    mean_engine_spill_bytes: f64,
 }
 
 impl MeanEngineUsage {
@@ -361,6 +407,7 @@ impl MeanEngineUsage {
         self.mean_engine_cpu_used_cores += usage.mean_engine_cpu_used_cores;
         self.mean_engine_cpu_samples += usage.mean_engine_cpu_samples;
         self.mean_engine_memory_reserved_bytes += usage.mean_engine_memory_reserved_bytes;
+        self.mean_engine_spill_bytes += usage.mean_engine_spill_bytes;
     }
 }
 
@@ -384,6 +431,22 @@ impl Target {
             self.samples.clear();
             return;
         };
+        let signature = baseline_signature(&pool);
+        if self
+            .last_window
+            .as_ref()
+            .is_some_and(|baseline| signature.as_ref() != Some(&baseline.signature))
+        {
+            self.last_window = None;
+            self.samples.clear();
+        }
+        if self
+            .comparison_baseline
+            .as_ref()
+            .is_some_and(|baseline| signature.as_ref() != Some(&baseline.signature))
+        {
+            self.comparison_baseline = None;
+        }
         if !self.fresh(now, interval)
             || self.pool.as_ref().is_some_and(|previous| {
                 previous.backend_uuid != pool.backend_uuid
@@ -406,10 +469,16 @@ impl Target {
                 .map_or_else(
                     || admission.rejected.saturating_sub(previous.rejected),
                     |(current, previous)| {
+                        let current = aggregate_counters(current);
+                        let previous = aggregate_counters(previous);
                         current
-                            .counters
                             .capacity_rejected
-                            .saturating_sub(previous.counters.capacity_rejected)
+                            .saturating_sub(current.ingress_query_rejected)
+                            .saturating_sub(
+                                previous
+                                    .capacity_rejected
+                                    .saturating_sub(previous.ingress_query_rejected),
+                            )
                     },
                 )
         });
@@ -417,12 +486,24 @@ impl Target {
             .resources
             .as_ref()
             .is_some_and(|resources| resources.saturated);
+        let storage = pool
+            .resources
+            .as_ref()
+            .map(|resources| resources.storage)
+            .unwrap_or_default();
+        let storage_pressured = storage.io_shared_waiting > 0
+            || (storage.io_limit > 0
+                && storage.io_in_flight >= storage.io_limit
+                && storage.io_waiting > 0);
         let resource_pressured = backend_saturated
+            || storage_pressured
             || pool.engines.iter().any(|engine| {
                 engine.saturation_reasons.iter().any(|reason| {
                     matches!(
                         reason,
-                        EngineSaturationReason::Cpu | EngineSaturationReason::Memory
+                        EngineSaturationReason::Cpu
+                            | EngineSaturationReason::Memory
+                            | EngineSaturationReason::Disk
                     )
                 })
             });
@@ -463,18 +544,53 @@ impl Target {
         };
         let mut usage = EngineUsage::default();
         usage.add_pool(&pool);
+        let engine_overhead_bytes = estimated_engine_overhead(&pool);
+        let engine_memory_bytes = pool
+            .engines
+            .iter()
+            .map(|engine| engine.memory_limit_bytes as u64)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(engine_overhead_bytes);
+        let engine_spill_bytes = pool
+            .engines
+            .iter()
+            .map(|engine| engine.storage.spill_bytes)
+            .max()
+            .unwrap_or(0);
+        let spill_headroom_bytes = pool
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.disk)
+            .map(|disk| {
+                disk.spill_admission_headroom_bytes
+                    .unwrap_or(disk.spill_headroom_bytes)
+            });
         self.samples.push_back(Observation {
             at: now,
             queued: admission.queued,
             saturated: admission.saturated_engines,
-            rejected: admission.rejected,
+            rejected: pool
+                .workload
+                .as_ref()
+                .map_or(admission.rejected, |workload| {
+                    aggregate_counters(workload).capacity_rejected
+                }),
             pressured,
             resource_pressured,
+            storage_pressured,
+            storage_waiting: storage.io_waiting,
+            storage_shared_waiting: storage.io_shared_waiting,
+            storage_circuits_open: storage.io_circuits_open,
             throttled_fraction,
             consumer_wait_slots,
             active_slots,
             workload: pool.workload.clone(),
             headroom,
+            engine_memory_bytes,
+            engine_overhead_bytes,
+            engine_spill_bytes,
+            spill_headroom_bytes,
             usage,
         });
         while self
@@ -489,7 +605,11 @@ impl Target {
         if let Some(pool) = &self.pool
             && statistics.complete
             && !pool.draining
+            && !statistics.storage_limited
+            && !statistics.ingress_limited
+            && !statistics.catalog_limited
             && let Some(workload) = statistics.workload
+            && let Some(signature) = signature
         {
             let demand = statistics.demand_exceeds_capacity
                 && !statistics.consumer_limited
@@ -501,7 +621,12 @@ impl Target {
                         || !previous.fresh(policy)
                 })
             {
-                self.last_window = Some(SizeBaseline::new(pool.engines.len(), &workload, demand));
+                self.last_window = Some(SizeBaseline::new(
+                    pool.engines.len(),
+                    &workload,
+                    demand,
+                    signature,
+                ));
             }
         }
     }
@@ -515,6 +640,9 @@ impl Target {
             self.samples.iter().filter(|s| s.pressured).count() as f64 / count as f64;
         let resource_pressure_fraction =
             self.samples.iter().filter(|s| s.resource_pressured).count() as f64 / count as f64;
+        let storage_pressure_fraction =
+            self.samples.iter().filter(|s| s.storage_pressured).count() as f64 / count as f64;
+        let storage_limited = storage_pressure_fraction >= policy.pressure_fraction;
         let throttle_samples = self
             .samples
             .iter()
@@ -549,10 +677,19 @@ impl Target {
                     .as_ref()
                     .and_then(|window| window.completed_slot_consumer_wait_fraction)
             });
-        let demand_exceeds_capacity = pressure_fraction >= policy.pressure_fraction
+        let compute_demand = pressure_fraction >= policy.pressure_fraction
             || workload
                 .as_ref()
                 .is_some_and(|workload| workload.demand_exceeds_target(policy));
+        let ingress_demand = workload
+            .as_ref()
+            .is_some_and(|workload| workload.ingress_demand_exceeds_target(policy));
+        let ingress_limited = ingress_demand && !compute_demand;
+        let catalog_demand = workload
+            .as_ref()
+            .is_some_and(|workload| workload.catalog_demand_exceeds_target(policy));
+        let catalog_limited = catalog_demand && !compute_demand;
+        let demand_exceeds_capacity = compute_demand || ingress_demand || catalog_demand;
         let consumer_limited = consumer_wait_fraction
             .is_some_and(|fraction| fraction >= policy.consumer_wait_fraction)
             && resource_pressure_fraction < (1.0 - policy.pressure_fraction).max(0.01)
@@ -565,16 +702,34 @@ impl Target {
             usage.mean_engine_cpu_samples += sample.usage.engine_cpu_samples as f64 / sample_count;
             usage.mean_engine_memory_reserved_bytes +=
                 sample.usage.engine_memory_reserved_bytes as f64 / sample_count;
+            usage.mean_engine_spill_bytes += sample.usage.engine_spill_bytes as f64 / sample_count;
         }
         WindowStatistics {
             complete,
             samples: count,
             pressure_fraction,
             resource_pressure_fraction,
+            storage_pressure_fraction,
+            storage_limited,
+            mean_storage_io_waiting: self
+                .samples
+                .iter()
+                .map(|s| s.storage_waiting as f64)
+                .sum::<f64>()
+                / count as f64,
+            mean_storage_shared_waiting: self
+                .samples
+                .iter()
+                .map(|s| s.storage_shared_waiting as f64)
+                .sum::<f64>()
+                / count as f64,
+            storage_circuits_open: last.storage_circuits_open,
             mean_throttled_period_fraction,
             cpu_throttled,
             consumer_wait_fraction,
             consumer_limited,
+            ingress_limited,
+            catalog_limited,
             demand_exceeds_capacity,
             workload,
             mean_queued: self.samples.iter().map(|s| s.queued as f64).sum::<f64>() / count as f64,
@@ -598,12 +753,29 @@ impl Target {
             .map(|engine| engine.cpu_threads)
             .max()
             .unwrap();
-        let memory_bytes = pool
-            .engines
+        let memory_bytes = self
+            .samples
             .iter()
-            .map(|engine| engine.memory_limit_bytes)
+            .map(|sample| sample.engine_memory_bytes)
             .max()
             .unwrap();
+        let overhead_bytes = self
+            .samples
+            .iter()
+            .map(|sample| sample.engine_overhead_bytes)
+            .max()
+            .unwrap();
+        let spill_bytes = self
+            .samples
+            .iter()
+            .map(|sample| sample.engine_spill_bytes)
+            .max()
+            .unwrap();
+        let spill_headroom = self
+            .samples
+            .iter()
+            .filter_map(|sample| sample.spill_headroom_bytes)
+            .min();
         let headroom = self.samples.iter().map(|sample| sample.headroom).try_fold(
             (f64::INFINITY, f64::INFINITY),
             |(cpu, memory), sample| {
@@ -611,6 +783,11 @@ impl Target {
             },
         );
         let capacity = match headroom {
+            _ if spill_headroom
+                .is_some_and(|available| available == 0 || available < spill_bytes) =>
+            {
+                Capacity::Limited
+            }
             Some((cpu, memory)) if cpu >= cpu_cores as f64 && memory >= memory_bytes as f64 => {
                 Capacity::Fits
             }
@@ -618,7 +795,13 @@ impl Target {
             None => Capacity::Unknown,
         };
         Expansion {
-            capacity: if pool.engines.len() >= limit {
+            capacity: if statistics.catalog_limited {
+                Capacity::CatalogLimited
+            } else if statistics.ingress_limited {
+                Capacity::IngressLimited
+            } else if statistics.storage_limited {
+                Capacity::StorageLimited
+            } else if pool.engines.len() >= limit {
                 Capacity::EngineLimit
             } else if statistics.cpu_throttled {
                 Capacity::CpuThrottled
@@ -629,10 +812,57 @@ impl Target {
             },
             required_cpu_cores: cpu_cores,
             required_memory_bytes: memory_bytes,
+            estimated_overhead_bytes: overhead_bytes,
+            required_spill_bytes: spill_bytes,
+            spill_headroom_bytes: spill_headroom,
+            resource_domain: pool
+                .resources
+                .as_ref()
+                .and_then(|resources| resources.resource_domain.clone()),
             cpu_headroom_cores: headroom.map(|(cpu, _)| cpu.max(0.0)),
             memory_headroom_bytes: headroom.map(|(_, memory)| memory.max(0.0) as u64),
         }
     }
+}
+
+fn estimated_engine_overhead(pool: &EnginePoolLoad) -> u64 {
+    let explicit_overhead = pool
+        .engines
+        .iter()
+        .map(|engine| {
+            [
+                engine.buffered_result_bytes,
+                engine.storage.metadata_cache.bytes,
+                engine.storage.statistics_cache.bytes,
+                engine.storage.file_list_cache.bytes,
+            ]
+            .into_iter()
+            .fold(0, u64::saturating_add)
+        })
+        .max()
+        .unwrap_or(0);
+    let process_overhead = pool.resources.as_ref().map_or(0, |resources| {
+        let footprint = [
+            resources.process.rss_bytes,
+            resources.process.rust_heap_live_bytes,
+            resources.process.private_committed_bytes,
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0);
+        let reserved = pool
+            .engines
+            .iter()
+            .map(|engine| engine.memory_reserved_bytes as u64)
+            .fold(0, u64::saturating_add);
+        footprint
+            .saturating_sub(reserved)
+            .div_ceil(pool.engines.len().max(1) as u64)
+    });
+    // The measured process footprint already includes caches and result buffers.
+    // Use the greater estimate to avoid counting the same allocations twice.
+    explicit_overhead.max(process_overhead)
 }
 
 #[derive(Serialize)]
@@ -641,10 +871,17 @@ struct WindowStatistics {
     samples: usize,
     pressure_fraction: f64,
     resource_pressure_fraction: f64,
+    storage_pressure_fraction: f64,
+    storage_limited: bool,
+    mean_storage_io_waiting: f64,
+    mean_storage_shared_waiting: f64,
+    storage_circuits_open: usize,
     mean_throttled_period_fraction: Option<f64>,
     cpu_throttled: bool,
     consumer_wait_fraction: Option<f64>,
     consumer_limited: bool,
+    ingress_limited: bool,
+    catalog_limited: bool,
     demand_exceeds_capacity: bool,
     workload: Option<WorkloadWindow>,
     mean_queued: f64,
@@ -663,13 +900,20 @@ enum Capacity {
     EngineLimit,
     CpuThrottled,
     DiminishingReturns,
+    StorageLimited,
+    IngressLimited,
+    CatalogLimited,
 }
 
 #[derive(Serialize)]
 struct Expansion {
     capacity: Capacity,
     required_cpu_cores: usize,
-    required_memory_bytes: usize,
+    required_memory_bytes: u64,
+    estimated_overhead_bytes: u64,
+    required_spill_bytes: u64,
+    spill_headroom_bytes: Option<u64>,
+    resource_domain: Option<String>,
     cpu_headroom_cores: Option<f64>,
     memory_headroom_bytes: Option<u64>,
 }
@@ -687,7 +931,15 @@ struct Ensemble {
     mean_queued: f64,
     mean_saturated_engines: f64,
     rejected: u64,
+    storage_limited_backends: usize,
+    ingress_limited_backends: usize,
+    catalog_limited_backends: usize,
+    mean_storage_io_waiting: f64,
+    mean_storage_shared_waiting: f64,
+    storage_circuits_open: usize,
     workload_backends: usize,
+    metadata_active: u64,
+    metadata_queued: u64,
     rates: Rates,
     latencies: Latencies,
     completed_per_engine_per_second: f64,
@@ -706,6 +958,16 @@ impl Ensemble {
         self.mean_queued += statistics.mean_queued;
         self.mean_saturated_engines += statistics.mean_saturated_engines;
         self.rejected = self.rejected.saturating_add(statistics.rejected);
+        if let Some(workload) = &pool.workload {
+            self.metadata_active += workload.metadata.active;
+            self.metadata_queued += workload.metadata.queued;
+        }
+        self.storage_limited_backends += usize::from(statistics.storage_limited);
+        self.ingress_limited_backends += usize::from(statistics.ingress_limited);
+        self.catalog_limited_backends += usize::from(statistics.catalog_limited);
+        self.mean_storage_io_waiting += statistics.mean_storage_io_waiting;
+        self.mean_storage_shared_waiting += statistics.mean_storage_shared_waiting;
+        self.storage_circuits_open += statistics.storage_circuits_open;
         if let Some(workload) = &statistics.workload {
             self.workload_backends += 1;
             self.rates.add(&workload.rates);
@@ -735,16 +997,57 @@ fn recommend(
     } else {
         let eligible: Vec<_> = ready
             .iter()
-            .filter(|(_, statistics, _)| !statistics.consumer_limited)
+            .filter(|(_, statistics, _)| {
+                !statistics.consumer_limited
+                    && !statistics.storage_limited
+                    && !statistics.ingress_limited
+                    && !statistics.catalog_limited
+            })
             .collect();
         if eligible.is_empty() {
-            return ("consumer_bottleneck", Vec::new());
+            return (
+                if ready
+                    .iter()
+                    .any(|(_, statistics, _)| statistics.storage_limited)
+                {
+                    "storage_bottleneck"
+                } else if ready
+                    .iter()
+                    .any(|(_, statistics, _)| statistics.catalog_limited)
+                {
+                    "catalog_bottleneck"
+                } else if ready
+                    .iter()
+                    .any(|(_, statistics, _)| statistics.ingress_limited)
+                {
+                    "ingress_bottleneck"
+                } else {
+                    "consumer_bottleneck"
+                },
+                Vec::new(),
+            );
         }
-        let expandable: Vec<_> = eligible
+        let mut domains = HashSet::new();
+        let mut expandable: Vec<_> = eligible
             .iter()
             .filter(|(_, _, expansion)| expansion.capacity == Capacity::Fits)
+            .filter(|(_, _, expansion)| {
+                expansion
+                    .resource_domain
+                    .as_ref()
+                    .is_some_and(|domain| domains.insert(domain.clone()))
+            })
             .map(|(uuid, _, _)| *uuid)
             .collect();
+        // Without a resource-domain identity, two replicas may share the same
+        // host budget. Offer one expansion and remeasure after the change.
+        if expandable.is_empty()
+            && let Some((uuid, _, _)) = eligible
+                .iter()
+                .find(|(_, _, expansion)| expansion.capacity == Capacity::Fits)
+        {
+            expandable.push(*uuid);
+        }
         if !expandable.is_empty() {
             return ("add_engine", expandable);
         }
@@ -771,9 +1074,50 @@ mod tests {
     const INTERVAL: Duration = Duration::from_secs(5);
     const WINDOW: Duration = Duration::from_secs(30);
 
+    #[test]
+    fn expansion_estimates_include_overhead_and_select_one_replica_per_domain() {
+        let now = Instant::now();
+        let mut targets = [Target::default(), Target::default()];
+        for tick in 0..=6 {
+            for (i, target) in targets.iter_mut().enumerate() {
+                let mut sample = pool(Uuid::from_u128(i as u128 + 1), 8.0, 3);
+                sample.engines[0].buffered_result_bytes = 50;
+                sample.engines[0].storage.metadata_cache.bytes = 100;
+                sample.resources = Some(crate::contract::BackendResourceLoad {
+                    cpu_headroom_cores: Some(6.0),
+                    memory_headroom_bytes: Some(1000),
+                    resource_domain: Some("shared-node".into()),
+                    process: crate::contract::ProcessMemoryLoad {
+                        rss_bytes: Some(400),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                target.record(
+                    Some(sample),
+                    now + tick * INTERVAL,
+                    WINDOW,
+                    INTERVAL,
+                    ScalingPolicy::default(),
+                );
+            }
+        }
+        let ready = targets
+            .iter()
+            .map(|target| observation(target, 6))
+            .collect::<Vec<_>>();
+        assert_eq!(ready[0].2.required_memory_bytes, 750);
+        assert_eq!(ready[0].2.estimated_overhead_bytes, 250);
+        assert_eq!(
+            recommend(&ready, true),
+            ("add_engine", vec![Uuid::from_u128(1)])
+        );
+    }
+
     fn pool(uuid: Uuid, cpu_limit: f64, queued: usize) -> EnginePoolLoad {
         EnginePoolLoad {
             backend_uuid: uuid,
+            configuration_fingerprint: Some("test-config".into()),
             draining: false,
             policy: Policy::RoundRobin,
             engines: vec![EngineLoad {
@@ -811,6 +1155,7 @@ mod tests {
                 queue_deadline_ms: 30000,
                 queued,
                 queue_capacity: 64,
+                client_queue_capacity: Some(16),
                 queue_backend: "memory".into(),
                 concurrency_per_engine: 1,
                 cpu_threshold: 0.85,
@@ -833,6 +1178,189 @@ mod tests {
         let statistics = target.statistics(WINDOW, ScalingPolicy::default());
         let expansion = target.expansion(pool, limit, &statistics, &MarginalComparison::default());
         (pool.backend_uuid, statistics, expansion)
+    }
+
+    #[test]
+    fn ingress_rejections_without_engine_pressure_do_not_scale_compute() {
+        let now = Instant::now();
+        let id = Uuid::from_u128(1);
+        let mut target = Target::default();
+        for tick in 0..=6 {
+            let mut sample = pool(id, 8.0, 0);
+            sample.engines[0].saturated = false;
+            sample.engines[0].active_queries = 0;
+            sample.admission.saturated_engines = 0;
+            let count = u64::from(tick) * 10;
+            sample.workload = Some(WorkloadLoad {
+                counters: crate::contract::WorkloadCounters {
+                    submitted: count,
+                    capacity_rejected: count,
+                    ingress_query_rejected: count,
+                    ..Default::default()
+                },
+                active_slots: Default::default(),
+                timing: Default::default(),
+                metadata: Default::default(),
+                latency_bounds_micros: crate::contract::LATENCY_BOUNDS_MICROS,
+            });
+            target.record(
+                Some(sample),
+                now + tick * INTERVAL,
+                WINDOW,
+                INTERVAL,
+                ScalingPolicy::default(),
+            );
+        }
+        let observed = observation(&target, 6);
+        assert!(observed.1.ingress_limited);
+        assert!(observed.2.capacity == Capacity::IngressLimited);
+        assert_eq!(recommend(&[observed], true), ("ingress_bottleneck", vec![]));
+    }
+
+    #[test]
+    fn catalog_rejections_without_engine_pressure_do_not_scale_compute() {
+        let now = Instant::now();
+        let mut target = Target::default();
+        let id = Uuid::from_u128(2);
+        for tick in 0..=6 {
+            let mut sample = pool(id, 8.0, 0);
+            sample.engines[0].saturated = false;
+            sample.engines[0].active_queries = 0;
+            sample.admission.saturated_engines = 0;
+            let count = u64::from(tick) * 10;
+            sample.workload = Some(WorkloadLoad {
+                counters: crate::contract::WorkloadCounters {
+                    submitted: count,
+                    catalog_unavailable_rejected: count,
+                    unavailable_rejected: count,
+                    ..Default::default()
+                },
+                active_slots: Default::default(),
+                timing: Default::default(),
+                metadata: Default::default(),
+                latency_bounds_micros: crate::contract::LATENCY_BOUNDS_MICROS,
+            });
+            target.record(
+                Some(sample),
+                now + tick * INTERVAL,
+                WINDOW,
+                INTERVAL,
+                ScalingPolicy::default(),
+            );
+        }
+        let observed = observation(&target, 6);
+        assert!(observed.1.catalog_limited);
+        assert_eq!(recommend(&[observed], true), ("catalog_bottleneck", vec![]));
+    }
+
+    #[test]
+    fn metadata_pressure_drives_expansion_and_distinguishes_ingress_and_catalog_limits() {
+        for (kind, expected) in [
+            ("engine", "add_engine"),
+            ("ingress", "ingress_bottleneck"),
+            ("catalog", "catalog_bottleneck"),
+        ] {
+            let now = Instant::now();
+            let id = Uuid::from_u128(1);
+            let mut target = Target::default();
+            for tick in 0..=6 {
+                let work_queued = usize::from(kind == "engine") * 3;
+                let mut sample = pool(id, 8.0, work_queued);
+                let count = u64::from(tick) * 10;
+                let mut metadata = crate::contract::MetadataLoad {
+                    submitted: count,
+                    ..Default::default()
+                };
+                if kind == "engine" {
+                    metadata.active = 1;
+                    metadata.queued = work_queued as u64;
+                    metadata.admitted = count;
+                    metadata.completed = count;
+                    metadata.query_mix[0] = count;
+                    metadata.queue_wait.buckets[7] = count;
+                } else {
+                    sample.engines[0].saturated = false;
+                    sample.engines[0].active_queries = 0;
+                    sample.admission.saturated_engines = 0;
+                    metadata.capacity_rejected = count;
+                    if kind == "ingress" {
+                        metadata.ingress_rejected = count;
+                    } else {
+                        metadata.catalog_busy_rejected = count;
+                    }
+                }
+                sample.workload = Some(WorkloadLoad {
+                    counters: Default::default(),
+                    active_slots: crate::contract::SlotLoad {
+                        planning: metadata.active,
+                        ..Default::default()
+                    },
+                    timing: Default::default(),
+                    metadata,
+                    latency_bounds_micros: crate::contract::LATENCY_BOUNDS_MICROS,
+                });
+                target.record(
+                    Some(sample),
+                    now + tick * INTERVAL,
+                    WINDOW,
+                    INTERVAL,
+                    ScalingPolicy::default(),
+                );
+            }
+            let observed = observation(&target, 6);
+            let window = observed.1.workload.as_ref().unwrap();
+            assert!(window.rates.metadata_submitted_per_second > 0.0);
+            assert_eq!(
+                window.rates.submitted_per_second,
+                window.rates.metadata_submitted_per_second
+            );
+            assert_eq!(window.rates.rows_per_second, 0.0);
+            assert_eq!(recommend(&[observed], true).0, expected, "{kind}");
+        }
+    }
+
+    #[test]
+    fn sustained_shared_storage_wait_suppresses_compute_expansion() {
+        let now = Instant::now();
+        let mut constrained = Target::default();
+        let mut transient = Target::default();
+        for tick in 0..=6 {
+            for (id, target) in [&mut constrained, &mut transient].into_iter().enumerate() {
+                let mut sample = pool(Uuid::from_u128(id as u128 + 1), 8.0, 3);
+                sample.resources = Some(crate::contract::BackendResourceLoad {
+                    cpu_headroom_cores: Some(6.0),
+                    memory_headroom_bytes: Some(1500),
+                    storage: crate::contract::EngineStorageLoad {
+                        io_limit: 8,
+                        io_in_flight: 8,
+                        io_waiting: 2,
+                        io_shared_waiting: if id == 0 || tick == 0 { 2 } else { 0 },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                if id == 1 && tick != 0 {
+                    sample.resources.as_mut().unwrap().storage.io_in_flight = 2;
+                }
+                target.record(
+                    Some(sample),
+                    now + tick * INTERVAL,
+                    WINDOW,
+                    INTERVAL,
+                    ScalingPolicy::default(),
+                );
+            }
+        }
+        let limited = observation(&constrained, 6);
+        assert!(limited.1.storage_limited);
+        assert!(limited.2.capacity == Capacity::StorageLimited);
+        assert_eq!(recommend(&[limited], true), ("storage_bottleneck", vec![]));
+        let healthy = observation(&transient, 6);
+        assert!(!healthy.1.storage_limited);
+        assert_eq!(
+            recommend(&[observation(&constrained, 6), healthy], true),
+            ("add_engine", vec![Uuid::from_u128(2)])
+        );
     }
 
     #[test]

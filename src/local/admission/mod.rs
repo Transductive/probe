@@ -4,7 +4,10 @@
 
 mod rabbitmq;
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex as StdMutex},
+};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -15,11 +18,15 @@ pub use rabbitmq::RabbitMqConfig;
 
 use rabbitmq::RabbitQueue;
 
+/// Configured FIFO implementation for admission waiting turns.
 #[derive(Default)]
 pub enum AdmissionQueueConfig {
+    /// Local FIFO queue using Tokio synchronization primitives.
     #[default]
     Memory,
+    /// RabbitMQ-backed FIFO with connection recovery.
     RabbitMq(RabbitMqConfig),
+    /// Caller-supplied queue provider implementing the same turn contract.
     Custom(Arc<dyn AdmissionQueue>),
 }
 
@@ -43,9 +50,12 @@ impl AdmissionQueueConfig {
     }
 }
 
+/// Failure to acquire or retain a queue turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueueError {
+    /// Queue cannot accept additional pending tickets.
     Full,
+    /// Queue provider or its connection is unavailable.
     Unavailable,
 }
 
@@ -60,8 +70,14 @@ impl std::fmt::Display for QueueError {
 
 impl std::error::Error for QueueError {}
 
+/// Pluggable FIFO ordering for pending admission attempts.
+///
+/// The pool enforces total and per-client capacity and owns resource gating.
+/// A provider gives its head waiter exclusive permission to attempt admission.
+/// Cancelling a waiting future must release its place in the queue.
 #[async_trait]
 pub trait AdmissionQueue: Send + Sync {
+    /// Stable provider label for discovery and metrics.
     fn name(&self) -> &'static str;
 
     /// Wait for the next turn in FIFO order. Dropping this future cancels the
@@ -69,12 +85,66 @@ pub trait AdmissionQueue: Send + Sync {
     async fn wait_turn(&self) -> std::result::Result<QueueTurn, QueueError>;
 }
 
+/// Exclusive FIFO turn retained until admission succeeds or the attempt ends.
+///
+/// The provider-supplied guard is dropped with the turn, allowing the next
+/// waiter to proceed. Remote implementations may also signal disconnection.
 pub struct QueueTurn {
     _guard: Box<dyn Send>,
     disconnected: Option<CancellationToken>,
 }
 
+/// One client's queued tickets are bounded independently of the shared FIFO provider.
+pub(super) struct ClientQueueLimits {
+    capacity: usize,
+    waiting: StdMutex<HashMap<String, usize>>,
+}
+
+impl ClientQueueLimits {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            waiting: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn reserve(&self, key: &str) -> Option<ClientQueuePermit<'_>> {
+        let mut waiting = self.waiting.lock().unwrap();
+        let count = waiting.entry(key.to_owned()).or_default();
+        if *count >= self.capacity {
+            return None;
+        }
+        *count += 1;
+        Some(ClientQueuePermit {
+            limits: self,
+            key: key.to_owned(),
+        })
+    }
+}
+
+pub(super) struct ClientQueuePermit<'a> {
+    limits: &'a ClientQueueLimits,
+    key: String,
+}
+
+impl Drop for ClientQueuePermit<'_> {
+    fn drop(&mut self) {
+        let mut waiting = self.limits.waiting.lock().unwrap();
+        if let Some(count) = waiting.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                waiting.remove(&self.key);
+            }
+        }
+    }
+}
+
 impl QueueTurn {
+    /// Wrap a provider guard whose destructor releases the turn.
     pub fn new(guard: impl Send + 'static) -> Self {
         Self {
             _guard: Box::new(guard),
@@ -82,6 +152,7 @@ impl QueueTurn {
         }
     }
 
+    /// Wrap a provider guard and signal when its remote queue session is lost.
     pub fn with_disconnect(guard: impl Send + 'static, disconnected: CancellationToken) -> Self {
         Self {
             _guard: Box::new(guard),

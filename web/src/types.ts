@@ -10,6 +10,7 @@ export type QueryStatus =
   | "rejected";
 
 export interface QueryActivity {
+  metadata_only?: boolean;
   id: string;
   transport: string;
   catalog: string;
@@ -29,6 +30,13 @@ export interface QueryActivity {
   delivered_rows: number;
   delivered_batches: number;
   delivery_channel: DeliveryChannel | null;
+  delivery_status?: "not_started" | "pending" | "awaiting_cursor" | "streaming" | "completed" | "interrupted" | "abandoned";
+  delivery_finished_at_ms?: number | null;
+}
+
+export function isQueryActive(query: QueryActivity) {
+  return ["received", "queued", "planning", "streaming", "awaiting_cursor"].includes(query.status)
+    || ["pending", "awaiting_cursor", "streaming"].includes(query.delivery_status ?? "");
 }
 
 export type SlotPhase = "planning" | "execution" | "cursor_wait" | "delivery_wait";
@@ -53,6 +61,36 @@ export interface QueryDetail {
     client_id: string | null;
     user_agent: string | null;
   };
+  profile?: QueryProfile | null;
+  trace_id?: string | null;
+  trace_sampled?: boolean;
+}
+
+export interface QueryProfile {
+  physical_plan: string;
+  truncated: boolean;
+  finalized: boolean;
+  operators: {
+    id: number;
+    parent_id: number | null;
+    name: string;
+    metrics: { name: string; value: number; display: string; unit: string | null }[];
+  }[];
+  iceberg_scans: {
+    operator_id: number;
+    catalog: string;
+    database: string;
+    table: string;
+    table_uuid: string;
+    snapshot_id: string | null;
+    snapshot_data_files: number | null;
+    scans_started: number;
+    files_selected: number;
+    files_pruned: number | null;
+    selected_file_bytes: number;
+    bytes_read: number | null;
+    read_wait_ms: number;
+  }[];
 }
 
 export type FlowEvent =
@@ -113,6 +151,11 @@ interface StorageLoad {
   spill_bytes: number;
   spill_limit_bytes: number;
   spill_files: number;
+  io_in_flight?: number;
+  io_limit?: number;
+  io_waiting?: number;
+  io_shared_waiting?: number;
+  io_circuits_open?: number;
 }
 
 interface BackendResourceLoad {
@@ -146,6 +189,17 @@ interface BackendResourceLoad {
   datafusion_memory_limit_bytes: number;
   buffered_result_bytes: number;
   storage: StorageLoad;
+  disk?: {
+    filesystem_capacity_bytes: number | null;
+    filesystem_available_bytes: number | null;
+    minimum_free_bytes: number;
+    spill_budget_bytes: number;
+    spill_headroom_bytes: number;
+    spill_admission_limit_bytes?: number;
+    spill_admission_headroom_bytes?: number;
+    saturated: boolean;
+  } | null;
+  resource_domain?: string | null;
   saturated: boolean;
   saturation_reasons: string[];
   accepting_queries: boolean;
@@ -158,10 +212,20 @@ export interface AdminSnapshot {
   engines: Engine[];
   resources?: BackendResourceLoad | null;
   pending_cursors: number;
+  catalog_writes_in_flight?: number;
+  workload?: { counters: { submitted: number; ingress_query_rejected?: number; ingress_cursor_rejected?: number; ingress_other_rejected?: number; catalog_busy_rejected?: number; catalog_unavailable_rejected?: number }; metadata?: { submitted: number; active: number; queued: number; capacity_rejected: number; unavailable_rejected: number } } | null;
+  result_memory?: {
+    reserved_bytes: number;
+    limit_bytes: number;
+    batch_limit_bytes: number;
+    cursor_limit_bytes: number;
+    encoded_limit_bytes: number;
+  };
   admission: {
     enabled: boolean;
     queued: number;
     queue_capacity: number;
+    client_queue_capacity?: number;
     queue_backend?: string;
     saturation_policy: string;
     saturated_engines: number;
@@ -179,10 +243,12 @@ export interface AdminSnapshot {
     failed: number;
     cancelled: number;
     rejected: number;
+    abandoned_cursors?: number;
     rows: number;
     batches: number;
     recent: QueryActivity[];
     active: QueryActivity[];
-    delivery: { channel: DeliveryChannel; rows: number; batches: number }[];
+    history?: { capacity: number; ttl_seconds: number | null; retained_completed: number };
+    delivery: { channel: DeliveryChannel; rows: number; batches: number; completed?: number; interrupted?: number }[];
   };
 }

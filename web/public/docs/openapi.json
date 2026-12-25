@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Probe HTTP API",
-    "version": "0.0.1",
+    "version": "0.0.1-alpha",
     "description": "Read-only SQL queries with streaming NDJSON or Arrow IPC results, plus HTTP catalog management. One SQL statement per request. A cursor can be claimed once by HTTP or Arrow Flight."
   },
   "servers": [{ "url": "/" }],
@@ -16,7 +16,7 @@
       "post": {
         "tags": ["Queries"],
         "summary": "Submit a read-only SQL query",
-        "description": "Small results return inline. Larger results return a cursor that owns the remaining batch iterator. Set stream=true with response_type arrow or ndjson to stream the original batch iterator directly in the POST response. Requests may wait for engine capacity; a saturation rejection returns 429.",
+        "description": "Small results return inline when the complete response fits. Larger results return a cursor that owns the remaining batch iterator. Set stream=true with response_type arrow or ndjson to stream the original batch iterator directly in the POST response. Oversized batches are sliced along row boundaries into fitting encoded chunks. Cursor expiration begins after ticket publication. Requests may wait for engine capacity; saturation or catalog metadata concurrency rejections return 429, and an open catalog circuit returns 503.",
         "operationId": "submitQuery",
         "requestBody": {
           "required": true,
@@ -75,10 +75,13 @@
             }
           },
           "400": { "$ref": "#/components/responses/BadRequest" },
+          "408": { "description": "Request body deadline expired", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "413": { "description": "Request body or encoded response exceeds configured byte limit", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
           "429": { "$ref": "#/components/responses/ResourceExhausted" },
+          "502": { "description": "Iceberg catalog upstream failure", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
           "503": { "$ref": "#/components/responses/Unavailable" },
           "504": {
-            "description": "Query deadline expired before response headers were sent",
+            "description": "Query or catalog metadata deadline expired before response headers were sent",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/Error" }
@@ -139,7 +142,8 @@
                 "schema": { "$ref": "#/components/schemas/Error" }
               }
             }
-          }
+          },
+          "429": { "$ref": "#/components/responses/ResourceExhausted" }
         }
       },
       "head": {
@@ -237,6 +241,22 @@
             }
           },
           "502": { "$ref": "#/components/responses/CatalogUpstream" },
+          "504": { "$ref": "#/components/responses/CatalogDeadline" }
+        }
+      }
+    },
+    "/v1/catalogs/{catalog}": {
+      "delete": {
+        "tags": ["Catalogs"],
+        "summary": "Remove Runtime Catalog Registration",
+        "description": "Removes the persisted runtime registration. Existing Iceberg data is retained.",
+        "parameters": [{ "name": "catalog", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "204": { "description": "Registration Removed" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "description": "Catalog Not Found" },
+          "429": { "$ref": "#/components/responses/CatalogBusy" },
+          "500": { "description": "Registry Persistence Failed" },
           "504": { "$ref": "#/components/responses/CatalogDeadline" }
         }
       }
@@ -560,7 +580,7 @@
       "get": {
         "tags": ["Admission & health"],
         "summary": "Inspect a retained query",
-        "description": "Returns query activity, original SQL (up to 64 KiB), and originating client metadata. Client IDs are caller-reported.",
+        "description": "Returns query activity, original SQL (up to 64 KiB), originating client metadata, physical execution profile and Iceberg snapshot provenance. Client IDs are caller-reported.",
         "operationId": "queryDetail",
         "parameters": [
           {
@@ -580,6 +600,21 @@
             }
           },
           "404": { "description": "Query no longer retained" }
+        }
+      }
+    },
+    "/v1/admin/queries/{id}/cancel": {
+      "post": {
+        "tags": ["Admission & health"],
+        "summary": "Cancel Query",
+        "description": "Signal a queued or executing query to cancel and invalidate any unclaimed cursor associated with its UUID.",
+        "operationId": "cancelQuery",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": {
+          "202": { "description": "Cancellation Requested", "content": { "application/json": { "schema": { "type": "object", "properties": { "query_id": { "type": "string", "format": "uuid" }, "status": { "const": "cancellation_requested" } } } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "description": "Query Not Found" },
+          "409": { "description": "Query Has Finished" }
         }
       }
     },
@@ -708,7 +743,21 @@
         "properties": {
           "name": { "type": "string" },
           "kind": { "type": "string", "enum": ["local", "rest", "glue"] },
-          "source": { "type": "string", "enum": ["builtin", "boot", "runtime"] }
+          "source": { "type": "string", "enum": ["builtin", "boot", "runtime"] },
+          "ready": { "type": "boolean", "default": true, "description": "False while a catalog is awaiting automatic reconnection" },
+          "circuit": { "$ref": "#/components/schemas/CatalogCircuitLoad" },
+          "storage_circuit": { "$ref": "#/components/schemas/CatalogCircuitLoad" }
+        }
+      },
+      "CatalogCircuitLoad": {
+        "type": "object",
+        "properties": {
+          "state": { "type": "string", "enum": ["closed", "open", "half_open", "disabled"] },
+          "consecutive_failures": { "type": "integer" },
+          "retry_after_ms": { "type": ["integer", "null"] },
+          "in_flight": { "type": "integer" },
+          "max_in_flight": { "type": "integer" },
+          "failure_threshold": { "type": "integer" }
         }
       },
       "CatalogConfig": {
@@ -834,7 +883,7 @@
           "rows": {
             "type": "array",
             "items": { "type": "object", "additionalProperties": true },
-            "description": "SQL-derived JSON rows. Column names and value types are dynamic."
+            "description": "SQL-derived JSON rows. Decimals and integers outside JavaScript's safe range use exact strings. Non-string map keys use Arrow display strings at every nesting level, with exact decimal digits for integer keys and numeric suffixes for colliding display strings. Original key types remain in column metadata. Nonfinite floats use NaN, Infinity or -Infinity strings."
           }
         }
       },
@@ -892,7 +941,7 @@
           },
           "resource_pressure": {
             "type": "number",
-            "description": "Highest measured CPU or memory pressure relative to its threshold"
+            "description": "Highest measured CPU, memory or spill pressure relative to its limit"
           },
           "awaiting_cpu_sample": {
             "type": "boolean",
@@ -903,13 +952,13 @@
             "type": "boolean",
             "description": "Whether the shared backend gate and this engine's admission state allow new work"
           },
-          "buffered_result_bytes": { "type": "integer", "description": "Arrow preview/cursor batches retained by this engine" },
+          "buffered_result_bytes": { "type": "integer", "description": "Arrow preview/cursor batches retained by Probe and attributed to this engine" },
           "storage": { "$ref": "#/components/schemas/EngineStorageLoad" },
           "saturation_reasons": {
             "type": "array",
             "items": {
               "type": "string",
-              "enum": ["concurrency", "cpu", "memory"]
+              "enum": ["concurrency", "cpu", "memory", "disk"]
             }
           }
         }
@@ -927,6 +976,7 @@
           "queue_deadline_ms": { "type": "integer" },
           "queued": { "type": "integer" },
           "queue_capacity": { "type": "integer" },
+          "client_queue_capacity": { "type": "integer", "description": "Maximum waiting requests for a single reported client or peer" },
           "queue_backend": { "type": "string" },
           "concurrency_per_engine": {
             "type": "integer",
@@ -960,11 +1010,23 @@
             }
           },
           "resources": { "$ref": "#/components/schemas/BackendResources" },
+          "configuration_fingerprint": { "type": ["string", "null"], "description": "Versioned engine and resource configuration identity used for comparable scaling baselines" },
           "workload": { "description": "Cumulative query outcomes, Arrow volume, slot durations and latency histogram buckets since backend startup", "type": ["object", "null"], "properties": {
-            "counters": { "type": "object", "additionalProperties": true },
+            "counters": { "type": "object", "additionalProperties": true, "properties": {
+              "submitted": { "type": "integer", "description": "Query submissions including ingress capacity rejections" },
+              "capacity_rejected": { "type": "integer", "description": "Query capacity rejections across ingress and admission" },
+              "ingress_query_rejected": { "type": "integer" },
+              "ingress_cursor_rejected": { "type": "integer" },
+              "ingress_other_rejected": { "type": "integer" },
+              "catalog_busy_rejected": { "type": "integer" },
+              "catalog_unavailable_rejected": { "type": "integer" }
+            } },
             "active_slots": { "$ref": "#/components/schemas/SlotLoad" },
             "timing": { "type": "object", "additionalProperties": true },
-            "latency_bounds_micros": { "type": "array", "items": { "type": "integer" } }
+            "latency_bounds_micros": { "type": "array", "items": { "type": "integer" } },
+            "metadata": { "type": "object", "description": "Schema planning operations and their admission, queue and slot latency histograms. Fleet scaling combines these with SQL execution workload.", "additionalProperties": true, "properties": {
+              "submitted": { "type": "integer" }, "admitted": { "type": "integer" }, "active": { "type": "integer" }, "queued": { "type": "integer" }, "completed": { "type": "integer" }, "failed": { "type": "integer" }, "cancelled": { "type": "integer" }, "capacity_rejected": { "type": "integer" }, "unavailable_rejected": { "type": "integer" }, "ingress_rejected": { "type": "integer" }, "catalog_busy_rejected": { "type": "integer" }, "catalog_unavailable_rejected": { "type": "integer" }, "query_mix": { "type": "array", "items": { "type": "integer" } }
+            } }
           } }
         }
       },
@@ -984,7 +1046,12 @@
           "spilling_enabled": { "type": "boolean" },
           "spill_bytes": { "type": "integer", "description": "Current temporary disk bytes, separate from RAM" },
           "spill_limit_bytes": { "type": "integer" },
-          "spill_files": { "type": "integer" }
+          "spill_files": { "type": "integer" },
+          "io_in_flight": { "type": "integer" },
+          "io_limit": { "type": "integer" },
+          "io_waiting": { "type": "integer" },
+          "io_shared_waiting": { "type": "integer", "description": "Requests waiting for a shared pool or catalog gate" },
+          "io_circuits_open": { "type": "integer", "description": "Open storage circuits across the backend pool" }
         }
       },
       "CpuResourceLoad": {
@@ -1006,7 +1073,7 @@
       },
       "BackendResources": {
         "type": ["object", "null"],
-        "description": "Aggregate admission gate, memory accounting and storage. Memory views overlap.",
+        "description": "Aggregate admission gate, memory accounting and shared spill storage. Memory views overlap.",
         "properties": {
           "cpu": { "anyOf": [{ "$ref": "#/components/schemas/CpuResourceLoad" }, { "type": "null" }] },
           "memory": { "anyOf": [{ "$ref": "#/components/schemas/MemoryResourceLoad" }, { "type": "null" }] },
@@ -1034,7 +1101,18 @@
           },
           "datafusion_reserved_bytes": { "type": "integer" }, "datafusion_memory_limit_bytes": { "type": "integer" },
           "buffered_result_bytes": { "type": "integer" }, "storage": { "$ref": "#/components/schemas/EngineStorageLoad" },
-          "saturated": { "type": "boolean" }, "saturation_reasons": { "type": "array", "items": { "type": "string", "enum": ["cpu", "memory"] } },
+          "disk": { "type": ["object", "null"], "properties": {
+            "filesystem_capacity_bytes": { "type": ["integer", "null"] },
+            "filesystem_available_bytes": { "type": ["integer", "null"] },
+            "minimum_free_bytes": { "type": "integer" },
+            "spill_budget_bytes": { "type": "integer" },
+            "spill_headroom_bytes": { "type": "integer" },
+            "spill_admission_limit_bytes": { "type": "integer", "description": "Aggregate spill usage at which admission stops" },
+            "spill_admission_headroom_bytes": { "type": "integer", "description": "Remaining spill capacity before pool admission stops" },
+            "saturated": { "type": "boolean" }
+          } },
+          "resource_domain": { "type": ["string", "null"], "description": "Best-effort shared node resource identity" },
+          "saturated": { "type": "boolean" }, "saturation_reasons": { "type": "array", "items": { "type": "string", "enum": ["cpu", "memory", "disk"] } },
           "accepting_queries": { "type": "boolean" }
         }
       },
@@ -1046,7 +1124,7 @@
           "max_engines_per_backend": { "type": "integer" },
           "recommendation": {
             "type": "string",
-            "enum": ["insufficient_data", "warming_up", "no_sustained_pressure", "add_engine", "add_backend", "consumer_bottleneck"]
+            "enum": ["insufficient_data", "warming_up", "no_sustained_pressure", "add_engine", "add_backend", "consumer_bottleneck", "storage_bottleneck", "ingress_bottleneck", "catalog_bottleneck"]
           },
           "scaling_policy": { "type": "object", "additionalProperties": { "type": "number" } },
           "expand_backends": { "type": "array", "items": { "type": "string", "format": "uuid" } },
@@ -1060,6 +1138,7 @@
               "engine_cpu_used_cores": { "type": "number" },
               "engine_cpu_samples": { "type": "integer" },
               "engine_memory_reserved_bytes": { "type": "integer" },
+              "engine_spill_bytes": { "type": "integer" },
               "queued": { "type": "integer" },
               "mean_queued": { "type": "number" },
               "mean_saturated_engines": { "type": "number" },
@@ -1067,7 +1146,16 @@
               "mean_engine_cpu_used_cores": { "type": "number" },
               "mean_engine_cpu_samples": { "type": "number" },
               "mean_engine_memory_reserved_bytes": { "type": "number" },
+              "mean_engine_spill_bytes": { "type": "number" },
               "rejected": { "type": "integer", "description": "Rejection counter increase over the window" },
+              "storage_limited_backends": { "type": "integer" },
+              "ingress_limited_backends": { "type": "integer" },
+              "catalog_limited_backends": { "type": "integer" },
+              "metadata_active": { "type": "integer" },
+              "metadata_queued": { "type": "integer" },
+              "mean_storage_io_waiting": { "type": "number" },
+              "mean_storage_shared_waiting": { "type": "number" },
+              "storage_circuits_open": { "type": "integer" },
               "workload_backends": { "type": "integer" },
               "rates": { "type": "object", "additionalProperties": { "type": "number" } },
               "latencies": { "type": "object", "additionalProperties": { "type": ["number", "null"] } },
@@ -1092,10 +1180,17 @@
               "samples": { "type": "integer" },
               "pressure_fraction": { "type": "number" },
               "resource_pressure_fraction": { "type": "number" },
+              "storage_pressure_fraction": { "type": "number" },
+              "storage_limited": { "type": "boolean" },
+              "mean_storage_io_waiting": { "type": "number" },
+              "mean_storage_shared_waiting": { "type": "number" },
+              "storage_circuits_open": { "type": "integer" },
               "mean_throttled_period_fraction": { "type": ["number", "null"] },
               "cpu_throttled": { "type": "boolean" },
               "consumer_wait_fraction": { "type": ["number", "null"] },
               "consumer_limited": { "type": "boolean" },
+              "ingress_limited": { "type": "boolean" },
+              "catalog_limited": { "type": "boolean" },
               "demand_exceeds_capacity": { "type": "boolean" },
               "workload": { "type": ["object", "null"], "additionalProperties": true },
               "mean_queued": { "type": "number" },
@@ -1104,15 +1199,20 @@
               "mean_engine_cpu_used_cores": { "type": "number" },
               "mean_engine_cpu_samples": { "type": "number" },
               "mean_engine_memory_reserved_bytes": { "type": "number" },
+              "mean_engine_spill_bytes": { "type": "number" },
               "rejected": { "type": "integer" }
             }
           },
           "engine_expansion": {
             "type": "object",
             "properties": {
-              "capacity": { "type": "string", "enum": ["fits", "limited", "unknown", "engine_limit", "cpu_throttled", "diminishing_returns"] },
+              "capacity": { "type": "string", "enum": ["fits", "limited", "unknown", "engine_limit", "cpu_throttled", "diminishing_returns", "storage_limited", "ingress_limited", "catalog_limited"] },
               "required_cpu_cores": { "type": "integer" },
               "required_memory_bytes": { "type": "integer" },
+              "estimated_overhead_bytes": { "type": "integer" },
+              "required_spill_bytes": { "type": "integer" },
+              "spill_headroom_bytes": { "type": ["integer", "null"] },
+              "resource_domain": { "type": ["string", "null"] },
               "cpu_headroom_cores": { "type": ["number", "null"] },
               "memory_headroom_bytes": { "type": ["integer", "null"] }
             }
@@ -1129,6 +1229,7 @@
         "type": "object",
         "properties": {
           "id": { "type": "string" },
+          "metadata_only": { "type": "boolean", "description": "Schema planning operation with no record execution" },
           "transport": { "type": "string" },
           "catalog": { "type": "string" },
           "database": { "type": "string" },
@@ -1170,6 +1271,8 @@
           "batches": { "type": "integer" },
           "delivered_rows": { "type": "integer" },
           "delivered_batches": { "type": "integer" },
+          "delivery_status": { "type": "string", "enum": ["not_started", "pending", "awaiting_cursor", "streaming", "completed", "interrupted", "abandoned"] },
+          "delivery_finished_at_ms": { "type": ["integer", "null"] },
           "delivery_channel": {
             "type": ["string", "null"],
             "enum": ["http", "graphql", "graphql_subscription", "flight", null]
@@ -1182,6 +1285,9 @@
           "query": { "$ref": "#/components/schemas/QueryActivity" },
           "sql": { "type": "string" },
           "sql_truncated": { "type": "boolean" },
+          "trace_id": { "type": ["string", "null"] },
+          "trace_sampled": { "type": "boolean" },
+          "profile": { "oneOf": [{ "$ref": "#/components/schemas/QueryProfile" }, { "type": "null" }] },
           "client": {
             "type": "object",
             "properties": {
@@ -1190,6 +1296,27 @@
               "user_agent": { "type": ["string", "null"] }
             }
           }
+        }
+      },
+      "QueryProfile": {
+        "type": "object",
+        "properties": {
+          "physical_plan": { "type": "string" },
+          "truncated": { "type": "boolean" },
+          "finalized": { "type": "boolean" },
+          "operators": { "type": "array", "items": { "type": "object", "properties": {
+            "id": { "type": "integer" }, "parent_id": { "type": ["integer", "null"] }, "name": { "type": "string" },
+            "metrics": { "type": "array", "items": { "type": "object", "properties": {
+              "name": { "type": "string" }, "value": { "type": "integer" }, "display": { "type": "string" }, "unit": { "type": ["string", "null"] }
+            } } }
+          } } },
+          "iceberg_scans": { "type": "array", "items": { "type": "object", "properties": {
+            "operator_id": { "type": "integer" }, "catalog": { "type": "string" }, "database": { "type": "string" }, "table": { "type": "string" },
+            "table_uuid": { "type": "string", "format": "uuid" }, "snapshot_id": { "type": ["string", "null"], "description": "Exact decimal snapshot ID" },
+            "snapshot_data_files": { "type": ["integer", "null"] }, "scans_started": { "type": "integer" },
+            "files_selected": { "type": "integer" }, "files_pruned": { "type": ["integer", "null"], "description": "Combined partition and file pruning when scan planning completed and snapshot totals are available" },
+            "selected_file_bytes": { "type": "integer" }, "bytes_read": { "type": ["integer", "null"], "description": "Iceberg storage range bytes requested, including data and delete files" }, "read_wait_ms": { "type": "integer" }
+          } } }
         }
       },
       "Traffic": {
@@ -1201,12 +1328,20 @@
           "failed": { "type": "integer" },
           "cancelled": { "type": "integer" },
           "rejected": { "type": "integer" },
+          "abandoned_cursors": { "type": "integer" },
           "rows": { "type": "integer" },
           "batches": { "type": "integer" },
           "recent": {
             "type": "array",
-            "maxItems": 128,
             "items": { "$ref": "#/components/schemas/QueryActivity" }
+          },
+          "history": {
+            "type": "object",
+            "properties": {
+              "capacity": { "type": "integer" },
+              "ttl_seconds": { "type": ["integer", "null"] },
+              "retained_completed": { "type": "integer" }
+            }
           },
           "active": {
             "type": "array",
@@ -1223,7 +1358,9 @@
                   "enum": ["http", "graphql", "graphql_subscription", "flight"]
                 },
                 "rows": { "type": "integer" },
-                "batches": { "type": "integer" }
+                "batches": { "type": "integer" },
+                "completed": { "type": "integer" },
+                "interrupted": { "type": "integer" }
               }
             }
           }
@@ -1244,7 +1381,13 @@
               "node_count": { "type": "integer", "const": 1 },
               "cluster_mode": { "type": "string", "const": "standalone" },
               "traffic": { "$ref": "#/components/schemas/Traffic" },
-              "pending_cursors": { "type": "integer" }
+              "pending_cursors": { "type": "integer" },
+              "catalog_writes_in_flight": { "type": "integer" },
+              "result_memory": { "type": "object", "properties": {
+                "reserved_bytes": { "type": "integer" }, "limit_bytes": { "type": "integer" },
+                "batch_limit_bytes": { "type": "integer" }, "cursor_limit_bytes": { "type": "integer" },
+                "encoded_limit_bytes": { "type": "integer" }
+              } }
             }
           }
         ]

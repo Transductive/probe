@@ -34,7 +34,923 @@ use super::{
 };
 
 fn test_router(app: Arc<LocalBackend>) -> Router {
-    Ingress::new(app.clone(), app.clone(), app, AdminConfig::default()).http_router()
+    Ingress::new(
+        app.clone(),
+        app.clone(),
+        app.clone(),
+        AdminConfig::default(),
+    )
+    .with_result_budget(app.result_budget())
+    .http_router()
+}
+
+#[tokio::test]
+async fn graphql_schema_only_operations_plan_without_delivering_records() {
+    let app = app(Policy::RoundRobin).await;
+    let router = test_router(app.clone());
+    let before = app.pool.status().workload.unwrap();
+    for selection in [
+        "queryId columns { name dataType nullable }",
+        "queryId columns { name } rows @skip(if: true)",
+    ] {
+        let document = format!(
+            "{{ sql(catalog: \"local\", database: \"public\", sql: \"SELECT n FROM generate_series(1, 1000000) AS t(n)\") {{ {selection} }} }}"
+        );
+        let response = post(&router, "/graphql", json!({"query":document})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response: Value = serde_json::from_slice(&body(response).await).unwrap();
+        assert!(response.get("errors").is_none(), "{response}");
+        let result = &response["data"]["sql"];
+        assert_eq!(result["columns"][0]["name"], "n");
+        assert!(result.get("rows").is_none());
+        let id = result["queryId"].as_str().unwrap();
+        let detail: Value = serde_json::from_slice(
+            &body(get(&router, &format!("/v1/admin/queries/{id}")).await).await,
+        )
+        .unwrap();
+        assert_eq!(detail["query"]["metadata_only"], true);
+        assert_eq!(detail["query"]["status"], "completed");
+        assert_eq!(detail["query"]["rows"], 0);
+        assert_eq!(detail["query"]["delivered_rows"], 0);
+        assert_eq!(detail["query"]["delivered_batches"], 0);
+        assert_eq!(app.cursors.pending(), 0);
+    }
+    let after = app.pool.status().workload.unwrap();
+    assert_eq!(after.counters.submitted, before.counters.submitted);
+    assert_eq!(after.counters.rows, before.counters.rows);
+    assert_eq!(after.metadata.completed - before.metadata.completed, 2);
+
+    // A cursor-capable selection still performs the preview, but the inline
+    // response must not record delivery of an omitted rows field.
+    let response = post(&router, "/graphql", json!({"query":"{ sql(catalog: \"local\", database: \"public\", sql: \"SELECT 42 AS n\") { queryId cursorUrl columns { name } } }"})).await;
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    let id = result["data"]["sql"]["queryId"].as_str().unwrap();
+    assert!(result["data"]["sql"]["cursorUrl"].is_null());
+    let detail: Value =
+        serde_json::from_slice(&body(get(&router, &format!("/v1/admin/queries/{id}")).await).await)
+            .unwrap();
+    assert_eq!(detail["query"]["metadata_only"], false);
+    assert_eq!(detail["query"]["rows"], 1);
+    assert_eq!(detail["query"]["delivered_rows"], 0);
+    assert_eq!(detail["query"]["delivered_batches"], 0);
+    assert_eq!(detail["query"]["delivery_status"], "completed");
+}
+
+#[tokio::test]
+async fn graphql_metadata_subscription_emits_one_schema_event() {
+    let app = app(Policy::RoundRobin).await;
+    let router = test_router(app.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut request = format!("ws://{address}/graphql").into_client_request().unwrap();
+        request.headers_mut().insert("sec-websocket-protocol", "graphql-transport-ws".parse().unwrap());
+        let (mut socket, _) = connect_async(request).await.unwrap();
+        socket.send(Message::Text(json!({"type":"connection_init"}).to_string().into())).await.unwrap();
+        let ack: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(ack["type"], "connection_ack");
+        socket.send(Message::Text(json!({"id":"schema", "type":"subscribe", "payload":{"query":"subscription { sqlBatches(catalog: \"local\", database: \"public\", sql: \"SELECT n FROM generate_series(1, 1000000) AS t(n)\") { queryId columns { name } } }"}}).to_string().into())).await.unwrap();
+        let event: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(event["type"], "next");
+        assert_eq!(event["payload"]["data"]["sqlBatches"]["columns"][0]["name"], "n");
+        assert!(event["payload"]["data"]["sqlBatches"].get("rows").is_none());
+        let finished: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(finished["type"], "complete");
+        let workload = app.pool.status().workload.unwrap();
+        assert_eq!(workload.metadata.completed, 1);
+        assert_eq!(workload.counters.rows, 0);
+        assert_eq!(workload.counters.submitted, 0);
+        socket.close(None).await.unwrap();
+    }).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn small_streams_can_share_the_encoder_budget_without_reserving_maximum() {
+    let app = configured_app(
+        3,
+        Policy::RoundRobin,
+        AdmissionConfig {
+            enabled: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    let router = test_router(app.clone());
+    let mut pending = Vec::new();
+    for _ in 0..8 {
+        let response = post(&router, "/v1/query", json!({"catalog":"local", "database":"public", "sql":"SELECT 42 AS n", "response_type":"ndjson", "stream":true})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        pending.push(response);
+    }
+    assert_eq!(app.result_budget().used(), 0);
+    for response in pending {
+        assert_eq!(body(response).await.as_ref(), b"{\"n\":42}\n");
+    }
+    assert_eq!(app.result_budget().used(), 0);
+}
+
+#[tokio::test]
+async fn json_preview_can_share_a_budget_equal_to_its_inline_limit() {
+    let limits = crate::limits::ResultLimits {
+        total_bytes: 1024 * 1024,
+        batch_bytes: 32 * 1024,
+        cursor_bytes: 64 * 1024,
+        encoded_bytes: 1024 * 1024,
+    };
+    let budget = crate::limits::ResultBudget::new(limits).unwrap();
+    let app = Arc::new(LocalBackend::with_pool_budget(
+        EnginePool::new(
+            uuid::Uuid::new_v4(),
+            3,
+            Policy::RoundRobin,
+            Catalogs::load(Default::default()).unwrap(),
+            DataFusionConfig::default(),
+            AdmissionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
+        Cursors::new(Duration::from_secs(60), 16),
+        2,
+        limits.encoded_bytes,
+        budget.clone(),
+    ));
+    let router = test_router(app.clone());
+    let mut pending = Vec::new();
+    for _ in 0..8 {
+        let response = post(&router, "/v1/query", query("SELECT 1 AS n")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        pending.push(response);
+    }
+    assert!(budget.used() < 64 * 1024);
+    for response in pending {
+        let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+        assert_eq!(result["rows"], json!([{"n": 1}]));
+    }
+    assert_eq!(budget.used(), 0);
+    assert_eq!(app.cursors.pending(), 0);
+}
+
+async fn small_encoded_limit_app(ttl: Duration, inline_rows: usize) -> Arc<LocalBackend> {
+    Arc::new(LocalBackend::with_pool_budget(
+        EnginePool::new(
+            uuid::Uuid::new_v4(),
+            1,
+            Policy::RoundRobin,
+            Catalogs::load(Default::default()).unwrap(),
+            DataFusionConfig::default(),
+            AdmissionConfig::default(),
+        )
+        .await
+        .unwrap(),
+        Cursors::new(ttl, 16),
+        inline_rows,
+        4096,
+        crate::limits::ResultBudget::new(crate::limits::ResultLimits {
+            encoded_bytes: 1000,
+            ..Default::default()
+        })
+        .unwrap(),
+    ))
+}
+
+#[tokio::test]
+async fn preview_workspace_pressure_preserves_the_cursor() {
+    let app = small_encoded_limit_app(Duration::from_secs(60), 1000).await;
+    let budget = app.result_budget();
+    let router = test_router(app.clone());
+    let held = budget.reserve(budget.limits.total_bytes - 4000).unwrap();
+    let response = post(&router, "/v1/query", query("SELECT repeat('x', 500) AS n")).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    drop(held);
+    let response = get(&router, result["cursor_url"].as_str().unwrap()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let row: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(row, json!({"n":"x".repeat(500)}));
+    assert_eq!(app.pool.status().workload.unwrap().counters.submitted, 1);
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn oversized_graphql_schema_event_does_not_close_socket() {
+    let app = small_encoded_limit_app(Duration::from_secs(60), 1000).await;
+    let router = test_router(app);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut request = format!("ws://{address}/graphql").into_client_request().unwrap();
+        request.headers_mut().insert("sec-websocket-protocol", "graphql-transport-ws".parse().unwrap());
+        let (mut socket, _) = connect_async(request).await.unwrap();
+        socket.send(Message::Text(json!({"type":"connection_init"}).to_string().into())).await.unwrap();
+        let ack: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(ack["type"], "connection_ack");
+        let subscribe = |id: &str, sql: &str| Message::Text(json!({"id":id,"type":"subscribe","payload":{"query":"subscription Q($sql:String!) { sqlBatches(catalog:\"local\",database:\"public\",sql:$sql) { columns { name } } }","variables":{"sql":sql}}}).to_string().into());
+        socket.send(subscribe("large", &format!("SELECT 42 AS \"{}\"", "x".repeat(1500)))).await.unwrap();
+        let failure: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(failure["id"], "large");
+        assert_eq!(failure["type"], "next");
+        assert_eq!(failure["payload"]["errors"][0]["extensions"]["code"], "RESOURCE_EXHAUSTED");
+        let complete: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(complete, json!({"id":"large","type":"complete"}));
+        socket.send(subscribe("small", "SELECT 43 AS n")).await.unwrap();
+        let data: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(data["payload"]["data"]["sqlBatches"]["columns"], json!([{"name":"n"}]));
+        socket.close(None).await.unwrap();
+    }).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn envelope_overhead_promotes_the_original_preview_to_a_cursor() {
+    let app = small_encoded_limit_app(Duration::from_secs(60), 1000).await;
+    let router = test_router(app.clone());
+    let response = post(&router, "/v1/query", query("SELECT repeat('x', 750) AS n")).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    let id = result["query_id"].as_str().unwrap();
+    let response = get(&router, result["cursor_url"].as_str().unwrap()).await;
+    assert_eq!(response.headers()["x-probe-query-id"], id);
+    let row: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(row, json!({"n":"x".repeat(750)}));
+    assert_eq!(app.pool.status().workload.unwrap().counters.submitted, 1);
+
+    let response = post(&router, "/graphql", json!({"query":"query { alias: sql(catalog: \"local\", database: \"public\", sql: \"SELECT repeat('x', 880) AS n\") { queryId engineUuid backendUuid columns { name dataType nullable } rows cursorUrl flightTicket } }"})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    let result = &result["data"]["alias"];
+    assert!(result["rows"].is_null());
+    let cursor = result["cursorUrl"]
+        .as_str()
+        .expect("GraphQL promotes the same inline preview");
+    let response = get(&router, cursor).await;
+    assert_eq!(
+        response.headers()["x-probe-query-id"],
+        result["queryId"].as_str().unwrap()
+    );
+    let row: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(row, json!({"n":"x".repeat(880)}));
+    assert_eq!(app.pool.status().workload.unwrap().counters.submitted, 2);
+}
+
+#[tokio::test]
+async fn oversized_batches_stream_as_fitting_chunks_without_losing_rows() {
+    let app = small_encoded_limit_app(Duration::from_secs(60), 1000).await;
+    let router = test_router(app.clone());
+    let sql = "SELECT n FROM generate_series(1, 500) AS t(n)";
+    let response = post(&router, "/v1/query", query(sql)).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    let response = get(&router, result["cursor_url"].as_str().unwrap()).await;
+    let cursor_body = body(response).await;
+    let response = post(&router, "/v1/query", json!({"catalog":"local","database":"public","sql":sql,"response_type":"ndjson","stream":true})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await, cursor_body);
+    let values: Vec<i64> = String::from_utf8_lossy(&cursor_body)
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<Value>(line).unwrap()["n"]
+                .as_i64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(values, (1..=500).collect::<Vec<_>>());
+
+    let response = post(&router, "/v1/query", json!({"catalog":"local","database":"public","sql":sql,"response_type":"arrow","stream":true})).await;
+    let reader = StreamReader::try_new(Cursor::new(body(response).await), None).unwrap();
+    let batches: Vec<_> = reader.collect::<Result<_, _>>().unwrap();
+    assert!(batches.len() > 1);
+    let values: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(values, (1..=500).collect::<Vec<_>>());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut request = format!("ws://{address}/graphql").into_client_request().unwrap();
+        request.headers_mut().insert("sec-websocket-protocol", "graphql-transport-ws".parse().unwrap());
+        let (mut socket, _) = connect_async(request).await.unwrap();
+        socket.send(Message::Text(json!({"type":"connection_init"}).to_string().into())).await.unwrap();
+        socket.next().await.unwrap().unwrap();
+        let id = "chunk\"".repeat(20);
+        socket.send(Message::Text(json!({"id": id,"type":"subscribe","payload":{"query":"subscription Q($sql:String!) { output: sqlBatches(catalog:\"local\",database:\"public\",sql:$sql) { queryId columns { name dataType nullable } rows } }","variables":{"sql":sql}}}).to_string().into())).await.unwrap();
+        let mut rows = Vec::new();
+        let mut messages = 0;
+        loop {
+            let message = socket.next().await.unwrap().unwrap();
+            let text = message.to_text().unwrap();
+            assert!(text.len() <= 1000);
+            let value: Value = serde_json::from_str(text).unwrap();
+            if value["type"] == "complete" { break; }
+            assert_eq!(value["type"], "next", "{value}");
+            let batch = &value["payload"]["data"]["output"];
+            let records = batch["rows"].as_array().unwrap();
+            rows.extend(records.iter().map(|row| row["n"].as_i64().unwrap()));
+            messages += 1;
+        }
+        assert!(messages > 1);
+        assert_eq!(rows, (1..=500).collect::<Vec<_>>());
+        socket.close(None).await.unwrap();
+    }).await.unwrap();
+    server.abort();
+    assert_eq!(app.result_budget().used(), 0);
+}
+
+#[tokio::test]
+async fn cursor_ttl_begins_when_the_response_has_been_published() {
+    let ttl = Duration::from_millis(60);
+    let app = small_encoded_limit_app(ttl, 1).await;
+    let router = test_router(app.clone());
+    let sql = "SELECT n FROM generate_series(1,3) AS t(n)";
+    let response = post(&router, "/v1/query", query(sql)).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    tokio::time::sleep(ttl * 2).await;
+    app.cursors.expire();
+    assert_eq!(app.cursors.pending(), 1);
+    let envelope: Value = serde_json::from_slice(&body(response).await).unwrap();
+    let response = get(&router, envelope["cursor_url"].as_str().unwrap()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body(response).await.as_ref(),
+        b"{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n"
+    );
+
+    let response = post(&router, "/v1/query", query(sql)).await;
+    let envelope: Value = serde_json::from_slice(&body(response).await).unwrap();
+    tokio::time::sleep(ttl * 2).await;
+    app.cursors.expire();
+    assert_eq!(app.cursors.pending(), 0);
+    assert_eq!(
+        get(&router, envelope["cursor_url"].as_str().unwrap())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn failed_cursor_publication_revokes_the_provisional_cursor() {
+    let app = configured_app(
+        1,
+        Policy::RoundRobin,
+        AdmissionConfig {
+            concurrency_per_engine: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    let budget = crate::limits::ResultBudget::new(crate::limits::ResultLimits {
+        encoded_bytes: 1024,
+        ..Default::default()
+    })
+    .unwrap();
+    let router = Ingress::new(
+        app.clone(),
+        app.clone(),
+        app.clone(),
+        AdminConfig::default(),
+    )
+    .with_result_budget(budget)
+    .http_router();
+    let sql = format!(
+        "SELECT n AS \"{}\" FROM generate_series(1, 10000) AS t(n)",
+        "a".repeat(1800)
+    );
+    let gql = |sql: &str, fields: &str| json!({"query":format!("query Q($sql: String!) {{ sql(catalog: \"local\", database: \"public\", sql:$sql) {{ {fields} }} }}"),"variables":{"sql":sql}});
+    for (path, payload, expected) in [
+        ("/v1/query", query(&sql), StatusCode::PAYLOAD_TOO_LARGE),
+        (
+            "/graphql",
+            gql(&sql, "cursorUrl columns { name }"),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (
+            "/graphql",
+            gql("SELECT n FROM generate_series(1, 10000) AS t(n)", "rows"),
+            StatusCode::OK,
+        ),
+    ] {
+        let response = post(&router, path, payload).await;
+        assert_eq!(response.status(), expected);
+        let result = body(response).await;
+        if path == "/graphql" && expected == StatusCode::OK {
+            assert!(serde_json::from_slice::<Value>(&result).unwrap()["errors"].is_array());
+        }
+        assert_eq!(app.cursors.pending(), 0);
+        tokio::time::timeout(Duration::from_secs(2), app.wait_for_idle())
+            .await
+            .unwrap();
+    }
+    let response = post(
+        &router,
+        "/v1/query",
+        query("SELECT n FROM generate_series(1, 10000) AS t(n)"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    drop(response);
+    assert_eq!(app.cursors.pending(), 0);
+}
+
+#[tokio::test]
+async fn flight_schema_rejections_are_metadata_workload_only() {
+    let app = configured_app(
+        1,
+        Policy::RoundRobin,
+        AdmissionConfig {
+            concurrency_per_engine: 1,
+            saturation_policy: SaturationPolicy::Reject,
+            ..Default::default()
+        },
+    )
+    .await;
+    let router = test_router(app.clone());
+    let response = post(
+        &router,
+        "/v1/query",
+        query("SELECT n FROM generate_series(1, 10000) AS t(n)"),
+    )
+    .await;
+    let envelope: Value = serde_json::from_slice(&body(response).await).unwrap();
+    let before = app.pool.status().workload.unwrap();
+    let flight = Flight::new(app.clone());
+    for _ in 0..3 {
+        let result = flight
+            .get_schema(tonic::Request::new(FlightDescriptor::new_cmd(
+                query("SELECT 42").to_string(),
+            )))
+            .await;
+        assert_eq!(result.unwrap_err().code(), tonic::Code::ResourceExhausted);
+    }
+    let after = app.pool.status().workload.unwrap();
+    assert_eq!(after.counters.submitted, before.counters.submitted);
+    assert_eq!(
+        after.counters.capacity_rejected,
+        before.counters.capacity_rejected
+    );
+    assert_eq!(after.metadata.submitted - before.metadata.submitted, 3);
+    assert_eq!(
+        after.metadata.capacity_rejected - before.metadata.capacity_rejected,
+        3
+    );
+    body(get(&router, envelope["cursor_url"].as_str().unwrap()).await).await;
+    flight
+        .get_schema(tonic::Request::new(FlightDescriptor::new_cmd(
+            query("SELECT 42").to_string(),
+        )))
+        .await
+        .unwrap();
+    let metadata = app.pool.status().workload.unwrap().metadata;
+    assert_eq!(metadata.admitted, 1);
+    assert_eq!(metadata.completed, 1);
+    assert_eq!(metadata.active, 0);
+}
+
+#[tokio::test]
+async fn websocket_initialization_deadline_releases_connection() {
+    let app = app(Policy::RoundRobin).await;
+    let router = Ingress::new(app.clone(), app.clone(), app, AdminConfig::default())
+        .with_limits(crate::ingress::IngressLimits {
+            websocket_connections: 1,
+            request_body_timeout: Duration::from_millis(50),
+            ..Default::default()
+        })
+        .unwrap()
+        .http_router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let request = || {
+        let mut request = format!("ws://{address}/graphql")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            "sec-websocket-protocol",
+            "graphql-transport-ws".parse().unwrap(),
+        );
+        request
+    };
+    let (mut socket, _) = connect_async(request()).await.unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(2), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(message, Message::Close(Some(frame)) if u16::from(frame.code) == 4408));
+    let (mut next, _) = connect_async(request()).await.unwrap();
+    next.close(None).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn catalog_writes_are_rejected_during_drain_and_existing_writes_are_counted() {
+    let app = app(Policy::RoundRobin).await;
+    let router = test_router(app.clone());
+    let (started, beginning) = tokio::sync::oneshot::channel();
+    let (finish, ending) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn({
+        let app = app.clone();
+        async move {
+            app.pool
+                .catalogs()
+                .write_admin(|permit| async move {
+                    let _permit = permit;
+                    started.send(()).unwrap();
+                    ending.await.unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+    });
+    beginning.await.unwrap();
+    app.start_draining();
+    assert!(app.has_pending_catalog_writes());
+    let rejected = post(
+        &router,
+        "/v1/catalogs/local/databases",
+        json!({"name":"new_database"}),
+    )
+    .await;
+    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(get(&router, "/v1/catalogs").await.status(), StatusCode::OK);
+    finish.send(()).unwrap();
+    task.await.unwrap();
+    assert!(!app.has_pending_catalog_writes());
+}
+
+#[tokio::test]
+async fn cancel_query_by_uuid_releases_queued_cursor_and_streaming_work() {
+    let app = configured_app(
+        1,
+        Policy::RoundRobin,
+        AdmissionConfig {
+            concurrency_per_engine: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    let router = test_router(app.clone());
+    let holder = post(
+        &router,
+        "/v1/query",
+        query("SELECT n FROM generate_series(1, 100) AS t(n)"),
+    )
+    .await;
+    let holder_id = holder.headers()["x-probe-query-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let cursor: Value = serde_json::from_slice(&body(holder).await).unwrap();
+    let url = cursor["cursor_url"].as_str().unwrap();
+    let queued = tokio::spawn({
+        let router = router.clone();
+        async move { post(&router, "/v1/query", query("SELECT 99 AS queued")).await }
+    });
+    let queued_id = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let activity = serde_json::to_value(app.pool.activity()).unwrap();
+            if let Some(entry) = activity["active"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["status"] == "queued")
+            {
+                break entry["id"].as_str().unwrap().to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        post(
+            &router,
+            &format!("/v1/admin/queries/{queued_id}/cancel"),
+            json!({})
+        )
+        .await
+        .status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(queued.await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let detail: Value = serde_json::from_slice(
+        &body(get(&router, &format!("/v1/admin/queries/{queued_id}")).await).await,
+    )
+    .unwrap();
+    assert_eq!(detail["query"]["stop_reason"], "user_cancelled");
+    assert_eq!(app.pool.status().admission.queued, 0);
+    assert_eq!(
+        post(
+            &router,
+            &format!("/v1/admin/queries/{holder_id}/cancel"),
+            json!({})
+        )
+        .await
+        .status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(get(&router, url).await.status(), StatusCode::NOT_FOUND);
+
+    let stream = post(&router, "/v1/query", json!({"catalog":"local","database":"public","sql":"SELECT n FROM generate_series(1, 10000000) AS t(n)", "response_type":"ndjson", "stream":true})).await;
+    assert_eq!(stream.status(), StatusCode::OK);
+    let stream_id = stream.headers()["x-probe-query-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let mut batches = stream.into_body().into_data_stream();
+    assert!(batches.next().await.unwrap().is_ok());
+    assert_eq!(
+        post(
+            &router,
+            &format!("/v1/admin/queries/{stream_id}/cancel"),
+            json!({})
+        )
+        .await
+        .status(),
+        StatusCode::ACCEPTED
+    );
+    assert!(batches.next().await.unwrap().is_err());
+    drop(batches);
+    tokio::time::timeout(Duration::from_secs(3), app.wait_for_idle())
+        .await
+        .unwrap();
+    let detail: Value = serde_json::from_slice(
+        &body(get(&router, &format!("/v1/admin/queries/{stream_id}")).await).await,
+    )
+    .unwrap();
+    assert_eq!(detail["query"]["stop_reason"], "user_cancelled");
+    assert_eq!(detail["profile"]["finalized"], true);
+}
+
+#[tokio::test]
+async fn client_queue_limit_preserves_capacity_for_other_clients() {
+    let app = configured_app(
+        1,
+        Policy::RoundRobin,
+        AdmissionConfig {
+            concurrency_per_engine: 1,
+            queue_capacity: 3,
+            client_queue_capacity: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    let router = test_router(app.clone());
+    let response = post(
+        &router,
+        "/v1/query",
+        query("SELECT n FROM generate_series(1, 100) AS t(n)"),
+    )
+    .await;
+    let cursor: Value = serde_json::from_slice(&body(response).await).unwrap();
+    let client_request = |name: &'static str| {
+        let router = router.clone();
+        async move {
+            router
+                .oneshot(
+                    Request::post("/v1/query")
+                        .header("content-type", "application/json")
+                        .header("x-probe-client-id", name)
+                        .body(Body::from(query("SELECT 42 AS n").to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let first = tokio::spawn(client_request("client-a"));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while app.pool.status().admission.queued != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let rejection = client_request("client-a").await;
+    assert_eq!(rejection.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        String::from_utf8_lossy(&body(rejection).await).contains("client admission queue limit")
+    );
+    let second = tokio::spawn(client_request("client-b"));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while app.pool.status().admission.queued != 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    body(get(&router, cursor["cursor_url"].as_str().unwrap()).await).await;
+    assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(second.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(app.pool.status().admission.queued, 0);
+}
+
+#[tokio::test]
+async fn query_inspector_retains_actual_operator_metrics() {
+    let router = test_router(app(Policy::RoundRobin).await);
+    let response = post(
+        &router,
+        "/v1/query",
+        query("SELECT sum(n) AS total FROM generate_series(1, 10000) AS t(n)"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let id = response.headers()["x-probe-query-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    body(response).await;
+    let detail: Value =
+        serde_json::from_slice(&body(get(&router, &format!("/v1/admin/queries/{id}")).await).await)
+            .unwrap();
+    let profile = &detail["profile"];
+    assert_eq!(profile["finalized"], true);
+    assert!(
+        profile["physical_plan"]
+            .as_str()
+            .unwrap()
+            .contains("Aggregate")
+    );
+    assert!(
+        profile["operators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|operator| operator["metrics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|metric| metric["name"] == "output_rows"))
+    );
+    assert_eq!(profile["iceberg_scans"], json!([]));
+}
+
+#[tokio::test]
+async fn queued_graphql_requests_leave_result_capacity_for_cursor_consumers() {
+    let app = configured_app(
+        1,
+        Policy::RoundRobin,
+        AdmissionConfig {
+            concurrency_per_engine: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    let router = Ingress::new(
+        app.clone(),
+        app.clone(),
+        app.clone(),
+        AdminConfig::default(),
+    )
+    .with_result_budget(app.result_budget())
+    .with_limits(crate::ingress::IngressLimits {
+        requests: 4,
+        ..Default::default()
+    })
+    .unwrap()
+    .http_router();
+    let response = post(
+        &router,
+        "/v1/query",
+        query("SELECT n FROM generate_series(1, 100) AS t(n)"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let cursor: Value = serde_json::from_slice(&body(response).await).unwrap();
+    let url = cursor["cursor_url"].as_str().unwrap();
+    let mut requests = Vec::new();
+    for _ in 0..4 {
+        let router = router.clone();
+        requests.push(tokio::spawn(async move {
+            let response = post(&router, "/graphql", json!({"query":"{ sql(catalog: \"local\", database: \"public\", sql: \"SELECT 1 AS n\") { rows } }"})).await;
+            let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+            assert_eq!(result["data"]["sql"]["rows"], json!([{"n":1}]), "{result}");
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.pool.status().admission.queued != 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(app.result_budget().used() < app.result_budget().limits.encoded_bytes);
+    let before = app.pool.status().workload.unwrap().counters;
+    let rejected = post(&router, "/graphql", json!({"query":"{ sql(catalog: \"local\", database: \"public\", sql: \"SELECT 2 AS n\") { rows } }"})).await;
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    let after = app.pool.status().workload.unwrap().counters;
+    assert_eq!(after.submitted - before.submitted, 1);
+    assert_eq!(after.capacity_rejected - before.capacity_rejected, 1);
+    assert_eq!(
+        after.ingress_query_rejected - before.ingress_query_rejected,
+        1
+    );
+    assert_eq!(get(&router, "/v1/admin").await.status(), StatusCode::OK);
+    let response = get(&router, url).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    body(response).await;
+    for request in requests {
+        request.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn json_preserves_exact_numbers_across_protocols() {
+    let router = test_router(app(Policy::RoundRobin).await);
+    let sql = "SELECT CAST('12345678901234567890.123456789' AS DECIMAL(38,9)) AS d, CAST(9007199254740993 AS BIGINT) AS n, CAST('NaN' AS DOUBLE) AS nan, CAST('Infinity' AS DOUBLE) AS pos, CAST('-Infinity' AS DOUBLE) AS neg";
+    let expected = json!({"d":"12345678901234567890.123456789", "n":"9007199254740993", "nan":"NaN", "pos":"Infinity", "neg":"-Infinity"});
+    let response = post(&router, "/v1/query", query(sql)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(result["rows"], json!([expected]));
+    let response = post(&router, "/v1/query", json!({"catalog":"local","database":"public","sql":sql,"response_type":"ndjson","stream":true})).await;
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(result, expected);
+    let response = post(&router, "/graphql", json!({"query":"query Q($sql: String!) { sql(catalog: \"local\", database: \"public\", sql: $sql) { rows } }", "variables":{"sql":sql}})).await;
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(result["data"]["sql"]["rows"], json!([expected]), "{result}");
+}
+
+#[tokio::test]
+async fn json_normalizes_nested_integer_map_keys_across_protocols() {
+    let router = test_router(app(Policy::RoundRobin).await);
+    let sql = "SELECT MAP {1: {'foo': 1}, -2: {'foo': 2}} AS m, MAP {'outer': MAP {9007199254740993: [1, 2]}} AS nested, [MAP {1: CAST(NULL AS INT)}] AS items";
+    let expected = json!({"m":{"1":{"foo":1},"-2":{"foo":2}},"nested":{"outer":{"9007199254740993":[1,2]}},"items":[{"1":null}]});
+    let response = post(&router, "/v1/query", query(sql)).await;
+    let status = response.status();
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["rows"], json!([expected]));
+    assert!(
+        result["columns"][0]["data_type"]
+            .as_str()
+            .unwrap()
+            .contains("Int64")
+    );
+
+    let response = post(&router, "/v1/query", json!({"catalog":"local","database":"public","sql":sql,"response_type":"ndjson","stream":true})).await;
+    let row: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(row, expected);
+
+    let response = post(&router, "/graphql", json!({"query":"query Q($sql: String!) { sql(catalog: \"local\", database: \"public\", sql: $sql) { rows } }", "variables":{"sql":sql}})).await;
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(result["data"]["sql"]["rows"], json!([expected]), "{result}");
+
+    let cursor_sql = format!("{sql} FROM generate_series(1, 3)");
+    let response = post(&router, "/v1/query", query(&cursor_sql)).await;
+    let status = response.status();
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED, "{result}");
+    let response = get(&router, result["cursor_url"].as_str().unwrap()).await;
+    let data = body(response).await;
+    let rows: Vec<Value> = String::from_utf8_lossy(&data)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows, vec![expected; 3]);
+
+    let response = post(&router, "/v1/query", json!({"catalog":"local","database":"public","sql":sql,"response_type":"arrow","stream":true})).await;
+    let mut reader = StreamReader::try_new(Cursor::new(body(response).await), None).unwrap();
+    let batch = reader.next().unwrap().unwrap();
+    let map = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::MapArray>()
+        .unwrap();
+    assert_eq!(map.key_type(), &arrow::datatypes::DataType::Int64);
+}
+
+#[tokio::test]
+async fn json_stringifies_other_scalar_map_keys() {
+    let router = test_router(app(Policy::RoundRobin).await);
+    let sql = "SELECT MAP {true: 'yes', false: 'no'} AS b, MAP {1.5: 'half'} AS f, MAP {CAST('123.45' AS DECIMAL(10,2)): 'decimal'} AS d, MAP {DATE '2025-01-01': 'date'} AS day";
+    let response = post(&router, "/v1/query", query(sql)).await;
+    let status = response.status();
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["rows"],
+        json!([{"b":{"true":"yes","false":"no"},"f":{"1.5":"half"},"d":{"123.45":"decimal"},"day":{"2025-01-01":"date"}}])
+    );
 }
 
 #[tokio::test]
@@ -56,7 +972,47 @@ async fn json_disambiguates_duplicate_columns_without_overwriting_existing_names
 }
 
 #[tokio::test]
-async fn graphql_rejects_multiple_sql_fields_before_any_admission() {
+async fn json_preserves_duplicate_nested_struct_fields_and_arrow_names() {
+    let router = test_router(app(Policy::RoundRobin).await);
+    let sql = "SELECT named_struct('n', 1, 'n', 2, 'n_2', 3) AS s, [named_struct('n', 4, 'n', 5)] AS items";
+    let result = post(&router, "/v1/query", query(sql)).await;
+    assert_eq!(result.status(), StatusCode::OK);
+    let result: Value = serde_json::from_slice(&body(result).await).unwrap();
+    let expected = json!({"s":{"n":1,"n_3":2,"n_2":3},"items":[{"n":4,"n_2":5}]});
+    assert_eq!(result["rows"], json!([expected]));
+
+    let response = post(&router, "/v1/query", json!({"catalog":"local","database":"public","sql":sql,"response_type":"ndjson","stream":true})).await;
+    let row: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(row, expected);
+
+    let response = post(&router, "/v1/query", json!({"catalog":"local","database":"public","sql":sql,"response_type":"arrow","stream":true})).await;
+    let reader = StreamReader::try_new(Cursor::new(body(response).await), None).unwrap();
+    let schema = reader.schema();
+    let datafusion::arrow::datatypes::DataType::Struct(fields) = schema.field(0).data_type() else {
+        panic!("expected struct")
+    };
+    assert_eq!(
+        fields
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>(),
+        ["n", "n", "n_2"]
+    );
+
+    let cte = "WITH t AS (SELECT named_struct('n', 1, 'n', 2) AS s) SELECT s, get_field(s, 'n') AS n FROM t";
+    let response = post(&router, "/v1/query", query(cte)).await;
+    let status = response.status();
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["rows"],
+        json!([{"s":{"n":1,"n_2":2},"n":1}]),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn graphql_rejects_multiple_operations_and_fragments_before_any_admission() {
     let local = configured_app(
         1,
         Policy::RoundRobin,
@@ -79,8 +1035,6 @@ async fn graphql_rejects_multiple_sql_fields_before_any_admission() {
             "only one SQL field is allowed per GraphQL operation"
         );
     }
-    let pool: Value = serde_json::from_slice(&body(get(&router, "/engines").await).await).unwrap();
-    assert_eq!(pool["engines"][0]["total_queries"], 0);
     let query = format!("query One {{ {field} }} query Two {{ a: {field} b: {field} }}");
     let response = post(
         &router,
@@ -89,8 +1043,110 @@ async fn graphql_rejects_multiple_sql_fields_before_any_admission() {
     )
     .await;
     let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(
+        result["errors"][0]["message"],
+        "exactly one GraphQL operation is required per document"
+    );
+
+    for query in [
+        "{ sql(catalog: \"local\", database: \"public\", sql: \"SELECT 42\") { ...Result ...Result } } fragment Result on ResultEnvelope { rows }",
+        "{ sql(catalog: \"local\", database: \"public\", sql: \"SELECT 42\") { ...Result } } fragment Result on ResultEnvelope { ...Result }",
+        "{ sql(catalog: \"local\", database: \"public\", sql: \"SELECT 42\") { ... on ResultEnvelope { ... on ResultEnvelope { rows } } } }",
+        "{ sql(catalog: \"local\", database: \"public\", sql: \"SELECT 42\") { ...Result } } fragment Result on ResultEnvelope { ...More } fragment More on ResultEnvelope { rows }",
+    ] {
+        let response = post(&router, "/graphql", json!({"query":query})).await;
+        let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+        assert!(
+            result["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("fragment"),
+            "{result}"
+        );
+    }
+    let pool: Value = serde_json::from_slice(&body(get(&router, "/engines").await).await).unwrap();
+    assert_eq!(pool["engines"][0]["total_queries"], 0);
+
+    let response = post(&router, "/graphql", json!({"query":"query One { sql(catalog: \"local\", database: \"public\", sql: \"SELECT n FROM generate_series(1, 100) AS t(n)\") { ...Result } } fragment Result on ResultEnvelope { cursorUrl }", "operationName":"One"})).await;
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert!(result.get("errors").is_none(), "{result}");
     let cursor = result["data"]["sql"]["cursorUrl"].as_str().unwrap();
     assert_eq!(get(&router, cursor).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn graphql_socket_capacity_rejects_only_the_new_operation() {
+    for (requests, websocket_operations) in [(8, 1), (1, 8)] {
+        let app = configured_app(
+            1,
+            Policy::RoundRobin,
+            AdmissionConfig {
+                concurrency_per_engine: 1,
+                saturation_policy: SaturationPolicy::Queue,
+                ..Default::default()
+            },
+        )
+        .await;
+        let router = Ingress::new(
+            app.clone(),
+            app.clone(),
+            app.clone(),
+            AdminConfig::default(),
+        )
+        .with_result_budget(app.result_budget())
+        .with_limits(crate::ingress::IngressLimits {
+            requests,
+            websocket_operations,
+            ..Default::default()
+        })
+        .unwrap()
+        .http_router();
+        let response = post(
+            &router,
+            "/v1/query",
+            query("SELECT n FROM generate_series(1,100) AS t(n)"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let envelope: Value = serde_json::from_slice(&body(response).await).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_router = router.clone();
+        let server =
+            tokio::spawn(async move { axum::serve(listener, server_router).await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut request = format!("ws://{address}/graphql").into_client_request().unwrap();
+            request.headers_mut().insert("sec-websocket-protocol", "graphql-transport-ws".parse().unwrap());
+            let (mut socket, _) = connect_async(request).await.unwrap();
+            socket.send(Message::Text(json!({"type":"connection_init"}).to_string().into())).await.unwrap();
+            let ack: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(ack["type"], "connection_ack");
+            let subscribe = |id: &str, sql: &str| Message::Text(json!({"id":id,"type":"subscribe","payload":{"query":"subscription Q($sql:String!) { sqlBatches(catalog:\"local\",database:\"public\",sql:$sql) { rows } }","variables":{"sql":sql}}}).to_string().into());
+            socket.send(subscribe("first", "SELECT 42 AS n")).await.unwrap();
+            while app.pool.status().admission.queued != 1 { tokio::time::sleep(Duration::from_millis(5)).await; }
+            socket.send(subscribe("second", "SELECT 43 AS n")).await.unwrap();
+            let rejected: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(rejected["type"], "error", "{rejected}");
+            assert_eq!(rejected["id"], "second");
+            assert_eq!(rejected["payload"][0]["extensions"]["code"], "RESOURCE_EXHAUSTED");
+            assert_eq!(app.pool.status().admission.queued, 1);
+            let response = get(&router, envelope["cursor_url"].as_str().unwrap()).await;
+            body(response).await;
+            let data: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(data["id"], "first");
+            assert_eq!(data["payload"]["data"]["sqlBatches"]["rows"], json!([{"n":42}]));
+            let complete: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(complete, json!({"type":"complete","id":"first"}));
+            socket.send(subscribe("second", "SELECT 43 AS n")).await.unwrap();
+            let data: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(data["id"], "second");
+            assert_eq!(data["payload"]["data"]["sqlBatches"]["rows"], json!([{"n":43}]));
+            let complete: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(complete, json!({"type":"complete","id":"second"}));
+            socket.close(None).await.unwrap();
+        }).await.unwrap();
+        server.abort();
+    }
 }
 
 #[tokio::test]
@@ -159,6 +1215,68 @@ async fn engine_discovery_reports_live_capacity_and_process_lifetime_identity() 
     );
 }
 
+#[tokio::test]
+async fn shared_sampler_publishes_completed_and_cancelled_execution_metrics() {
+    let app = configured_app(1, Policy::RoundRobin, AdmissionConfig::default()).await;
+    let mut first = app.snapshots.clone();
+    let second = app.snapshots.clone();
+    let mut stream = app
+        .pool
+        .execute(
+            serde_json::from_value(query("SELECT 42")).unwrap(),
+            "http",
+            QueryClient::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 1);
+    assert!(stream.next().await.is_none());
+    let completed = tokio::time::timeout(
+        Duration::from_secs(1),
+        first.wait_for(|snapshot| {
+            let snapshot: Value = serde_json::from_str(snapshot).unwrap();
+            snapshot["workload"]["counters"]["completed"] == 1
+                && snapshot["engines"][0]["active_queries"] == 0
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .clone();
+    assert_eq!(
+        serde_json::from_str::<Value>(&completed).unwrap()["workload"]["counters"]["completed_rows"],
+        1
+    );
+    assert!(Arc::ptr_eq(&completed, &second.borrow()));
+
+    let stream = app
+        .pool
+        .execute(
+            serde_json::from_value(query("SELECT 43")).unwrap(),
+            "http",
+            QueryClient::default(),
+        )
+        .await
+        .unwrap();
+    drop(stream);
+    let cancelled = tokio::time::timeout(
+        Duration::from_secs(1),
+        first.wait_for(|snapshot| {
+            let snapshot: Value = serde_json::from_str(snapshot).unwrap();
+            snapshot["workload"]["counters"]["cancelled"] == 1
+                && snapshot["engines"][0]["active_queries"] == 0
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .clone();
+    assert_eq!(
+        serde_json::from_str::<Value>(&cancelled).unwrap()["workload"]["counters"]["completed"],
+        1
+    );
+}
+
 async fn app(policy: Policy) -> Arc<LocalBackend> {
     configured_app(3, policy, AdmissionConfig::default()).await
 }
@@ -168,8 +1286,8 @@ async fn configured_app(
     policy: Policy,
     admission: AdmissionConfig,
 ) -> Arc<LocalBackend> {
-    Arc::new(LocalBackend {
-        pool: EnginePool::new(
+    Arc::new(LocalBackend::with_pool(
+        EnginePool::new(
             uuid::Uuid::new_v4(),
             size,
             policy,
@@ -179,10 +1297,10 @@ async fn configured_app(
         )
         .await
         .unwrap(),
-        cursors: Cursors::new(Duration::from_secs(60), 16),
-        inline_rows: 2,
-        inline_bytes: 1024 * 1024,
-    })
+        Cursors::new(Duration::from_secs(60), 16),
+        2,
+        1024 * 1024,
+    ))
 }
 
 #[tokio::test]
@@ -479,6 +1597,7 @@ async fn catalog_management_persists_and_updates_all_engines() {
         tables: Vec<String>,
         table_response: Value,
         list_table_calls: usize,
+        fail_load: bool,
     }
     let fixture = Arc::new(Mutex::new(Fixture {
         table_response: load_table,
@@ -558,6 +1677,10 @@ async fn catalog_management_persists_and_updates_all_engines() {
         .route(
             "/v1/namespaces/analytics/tables/events",
             route_get(|State(state): State<Arc<Mutex<Fixture>>>| async move {
+                let fail = state.lock().unwrap().fail_load;
+                if fail {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
                 Json(state.lock().unwrap().table_response.clone())
             }),
         )
@@ -571,31 +1694,41 @@ async fn catalog_management_persists_and_updates_all_engines() {
     let config = |name: &str| json!({"name": name, "kind": "rest", "properties": {"uri": uri}});
     let boot = || vec![serde_json::from_value(config("boot")).unwrap()];
     let make_app = || async {
-        Arc::new(LocalBackend {
-            pool: EnginePool::new(
+        Arc::new(LocalBackend::with_pool(
+            EnginePool::new(
                 uuid::Uuid::new_v4(),
                 3,
                 Policy::RoundRobin,
-                Catalogs::test_config(boot(), registry.clone()).unwrap(),
+                Catalogs::test_config_with_circuit(
+                    boot(),
+                    registry.clone(),
+                    super::CatalogCircuitConfig {
+                        failure_threshold: 1,
+                        cooldown: Duration::from_millis(500),
+                        call_timeout: Duration::from_millis(250),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
                 DataFusionConfig::default(),
                 AdmissionConfig::default(),
             )
             .await
             .unwrap(),
-            cursors: Cursors::new(Duration::from_secs(60), 16),
-            inline_rows: 100,
-            inline_bytes: 1024 * 1024,
-        })
+            Cursors::new(Duration::from_secs(60), 16),
+            100,
+            1024 * 1024,
+        ))
     };
     let app = make_app().await;
     let router = test_router(app.clone());
     let initial: Value =
         serde_json::from_slice(&body(get(&router, "/v1/catalogs").await).await).unwrap();
     assert_eq!(initial["catalogs"][0]["source"], "builtin");
-    assert_eq!(
-        initial["catalogs"][1],
-        json!({"name": "boot", "kind": "rest", "source": "boot"})
-    );
+    assert_eq!(initial["catalogs"][1]["name"], "boot");
+    assert_eq!(initial["catalogs"][1]["kind"], "rest");
+    assert_eq!(initial["catalogs"][1]["source"], "boot");
+    assert_eq!(initial["catalogs"][1]["circuit"]["state"], "closed");
 
     let (first, duplicate) = tokio::join!(
         post(&router, "/v1/catalogs", config("lake")),
@@ -705,30 +1838,116 @@ async fn catalog_management_persists_and_updates_all_engines() {
             .iter()
             .all(|engine| engine["total_queries"] == 1)
     );
+    fixture.lock().unwrap().fail_load = true;
+    let query = json!({"catalog": "lake", "database": "analytics", "sql": "SELECT count(*) AS n FROM events"});
+    let first_failure = post(&router, "/v1/query", query.clone()).await;
+    let failure_status = first_failure.status();
+    let failure_body = body(first_failure).await;
+    assert_eq!(
+        failure_status,
+        StatusCode::GATEWAY_TIMEOUT,
+        "{}",
+        String::from_utf8_lossy(&failure_body)
+    );
+    let total_queries = || {
+        app.pool
+            .loads()
+            .iter()
+            .map(|engine| engine.total_queries)
+            .sum::<u64>()
+    };
+    let before_rejection = total_queries();
+    let before_workload = app.pool.status().workload.unwrap().counters;
+    assert_eq!(
+        post(&router, "/v1/query", query.clone()).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(total_queries(), before_rejection);
+    let after_workload = app.pool.status().workload.unwrap().counters;
+    assert_eq!(
+        after_workload.catalog_unavailable_rejected - before_workload.catalog_unavailable_rejected,
+        1
+    );
+    assert_eq!(
+        after_workload.unavailable_rejected - before_workload.unavailable_rejected,
+        1
+    );
+    assert_eq!(
+        after_workload.capacity_rejected,
+        before_workload.capacity_rejected
+    );
+    let listed: Value =
+        serde_json::from_slice(&body(get(&router, "/v1/catalogs").await).await).unwrap();
+    let lake = listed["catalogs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|catalog| catalog["name"] == "lake")
+        .unwrap();
+    assert_eq!(lake["circuit"]["state"], "open");
+    assert_eq!(
+        post(
+            &router,
+            "/v1/query",
+            json!({"catalog": "local", "database": "public", "sql": "SELECT 1"})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    fixture.lock().unwrap().fail_load = false;
+    assert_eq!(post(&router, "/v1/query", json!({"catalog": "second", "database": "analytics", "sql": "SELECT count(*) FROM events"})).await.status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(525)).await;
+    assert_eq!(
+        post(&router, "/v1/query", query).await.status(),
+        StatusCode::OK
+    );
     drop(router);
     drop(app);
     let restarted = test_router(make_app().await);
     let catalogs: Value =
         serde_json::from_slice(&body(get(&restarted, "/v1/catalogs").await).await).unwrap();
-    assert_eq!(
-        catalogs["catalogs"][2],
-        json!({"name": "lake", "kind": "rest", "source": "runtime"})
-    );
-    assert_eq!(
-        catalogs["catalogs"][3],
-        json!({"name": "second", "kind": "rest", "source": "runtime"})
-    );
+    assert_eq!(catalogs["catalogs"][2]["name"], "lake");
+    assert_eq!(catalogs["catalogs"][3]["name"], "second");
+    for index in [2, 3] {
+        assert_eq!(catalogs["catalogs"][index]["kind"], "rest");
+        assert_eq!(catalogs["catalogs"][index]["source"], "runtime");
+        assert_eq!(catalogs["catalogs"][index]["circuit"]["state"], "closed");
+    }
     let restored: Value =
         serde_json::from_slice(&body(get(&restarted, tables_path).await).await).unwrap();
     assert_eq!(restored["tables"], json!(["events", "imported"]));
+    for (catalog, status) in [
+        ("boot", StatusCode::BAD_REQUEST),
+        ("missing", StatusCode::NOT_FOUND),
+        ("lake", StatusCode::NO_CONTENT),
+    ] {
+        let request = Request::builder()
+            .method("DELETE")
+            .uri(format!("/v1/catalogs/{catalog}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            restarted.clone().oneshot(request).await.unwrap().status(),
+            status
+        );
+    }
+    let restored = test_router(make_app().await);
+    let catalogs: Value =
+        serde_json::from_slice(&body(get(&restored, "/v1/catalogs").await).await).unwrap();
+    assert_eq!(catalogs["catalogs"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        get(&restored, tables_path).await.status(),
+        StatusCode::NOT_FOUND
+    );
     std::fs::remove_file(registry).unwrap();
     server.abort();
 }
 
 #[tokio::test]
 async fn bounded_admission_rejects_overflow_and_releases_on_cancel() {
-    let app = Arc::new(LocalBackend {
-        pool: EnginePool::new(
+    let app = Arc::new(LocalBackend::with_pool(
+        EnginePool::new(
             uuid::Uuid::new_v4(),
             1,
             Policy::RoundRobin,
@@ -742,10 +1961,10 @@ async fn bounded_admission_rejects_overflow_and_releases_on_cancel() {
         )
         .await
         .unwrap(),
-        cursors: Cursors::new(Duration::from_secs(60), 16),
-        inline_rows: 2,
-        inline_bytes: 1024 * 1024,
-    });
+        Cursors::new(Duration::from_secs(60), 16),
+        2,
+        1024 * 1024,
+    ));
     let router = test_router(app);
     let response = post(
         &router,
@@ -877,7 +2096,14 @@ async fn graphql_subscription_streams_batches_and_rejects_writes() {
         let ack: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(ack["type"], "connection_ack");
 
-        let query = "subscription($sql: String!) { sqlBatches(catalog: \"local\", database: \"public\", sql: $sql) { columns { name } rows } }";
+        let query = "subscription($sql: String!) { sqlBatches(catalog: \"local\", database: \"public\", sql: $sql) { ...Batch } } fragment Batch on ResultBatch { columns { name } rows }";
+        let repeated = query.replace("{ ...Batch }", "{ ...Batch ...Batch }");
+        socket.send(Message::Text(json!({"id":"invalid", "type":"subscribe", "payload":{"query":repeated,"variables":{"sql":"SELECT 42"}}}).to_string().into())).await.unwrap();
+        let rejected: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert!(rejected["payload"]["errors"][0]["message"].as_str().unwrap().contains("fragment"), "{rejected}");
+        let complete: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(complete["type"], "complete");
+        assert_eq!(complete["id"], "invalid");
         socket.send(Message::Text(json!({"id":"read", "type":"subscribe", "payload":{"query":query,"variables":{"sql":"SELECT n FROM generate_series(1, 20000) AS t(n)"}}}).to_string().into())).await.unwrap();
         let mut batch_count = 0;
         let mut row_count = 0;
@@ -901,6 +2127,23 @@ async fn graphql_subscription_streams_batches_and_rejects_writes() {
         let detail: Value = serde_json::from_slice(&body(get(&router, &format!("/v1/admin/queries/{id}")).await).await).unwrap();
         assert_eq!(detail["client"]["client_id"], "subscription-test");
         assert_eq!(detail["query"]["delivery_channel"], "graphql_subscription");
+
+        socket.send(Message::Text(json!({"id":"map", "type":"subscribe", "payload":{"query":query,"variables":{"sql":"SELECT MAP {1: {'foo': 1}} AS m"}}}).to_string().into())).await.unwrap();
+        let message: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(message["type"], "next", "{message}");
+        assert_eq!(message["payload"]["data"]["sqlBatches"]["rows"], json!([{"m":{"1":{"foo":1}}}]));
+        let complete: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(complete["type"], "complete");
+        assert_eq!(complete["id"], "map");
+
+        socket.send(Message::Text(json!({"id":"empty", "type":"subscribe", "payload":{"query":query,"variables":{"sql":"SELECT 1 AS n WHERE false"}}}).to_string().into())).await.unwrap();
+        let message: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(message["type"], "next", "{message}");
+        assert_eq!(message["payload"]["data"]["sqlBatches"]["columns"][0]["name"], "n");
+        assert_eq!(message["payload"]["data"]["sqlBatches"]["rows"], json!([]));
+        let complete: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(complete["type"], "complete");
+        assert_eq!(complete["id"], "empty");
 
         socket.send(Message::Text(json!({"id":"write", "type":"subscribe", "payload":{"query":query,"variables":{"sql":"CREATE TABLE forbidden AS SELECT 1"}}}).to_string().into())).await.unwrap();
         let rejected: Value = serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
@@ -1053,12 +2296,23 @@ async fn live_flow_stream_reports_lifecycle_and_actual_delivery_path() {
     assert_eq!(detail["client"]["user_agent"], "probe-test-agent");
     assert_eq!(detail["client"]["remote_addr"], "127.0.0.1:12345");
     assert_eq!(detail["query"]["delivered_rows"], 1);
-    let statuses: Vec<_> = events
+    let mut statuses: Vec<_> = events
         .iter()
         .filter(|e| e["kind"] == "state" && e["query"]["id"] == first_id)
         .map(|e| e["query"]["status"].as_str().unwrap())
         .collect();
+    statuses.dedup();
     assert_eq!(statuses, ["received", "planning", "streaming", "completed"]);
+    let mut delivery_statuses: Vec<_> = events
+        .iter()
+        .filter(|e| e["kind"] == "state" && e["query"]["id"] == first_id)
+        .map(|e| e["query"]["delivery_status"].as_str().unwrap())
+        .collect();
+    delivery_statuses.dedup();
+    assert_eq!(
+        delivery_statuses,
+        ["not_started", "pending", "streaming", "completed"]
+    );
     assert!(
         events
             .iter()
@@ -1155,6 +2409,17 @@ async fn direct_http_stream_reports_query_identity_and_cancels() {
             {
                 assert_eq!(admin["traffic"]["recent"][0]["id"], cancelled_id);
                 assert_eq!(admin["traffic"]["recent"][0]["status"], "cancelled");
+                assert_eq!(
+                    admin["traffic"]["recent"][0]["delivery_status"],
+                    "interrupted"
+                );
+                let http = admin["traffic"]["delivery"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|item| item["channel"] == "http")
+                    .unwrap();
+                assert_eq!(http["interrupted"], 1);
                 assert_eq!(admin["pending_cursors"], 0);
                 break;
             }
@@ -1253,6 +2518,14 @@ async fn flight_returns_native_batches() {
     let app = app(Policy::RoundRobin).await;
     let service = Flight::new(app.clone());
     let descriptor = FlightDescriptor::new_cmd(query("SELECT 42 AS n").to_string());
+    let before = app.pool.status().workload.unwrap().counters;
+    service
+        .get_schema(tonic::Request::new(descriptor.clone()))
+        .await
+        .unwrap();
+    let after = app.pool.status().workload.unwrap().counters;
+    assert_eq!(before.completed, after.completed);
+    assert_eq!(before.cancelled, after.cancelled);
     let mut request = tonic::Request::new(descriptor);
     request
         .metadata_mut()

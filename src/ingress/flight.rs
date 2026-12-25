@@ -1,30 +1,148 @@
-use std::{pin::Pin, sync::Arc};
+//! Arrow Flight adapter for SQL CMD descriptors and single-use result tickets.
+//!
+//! Native IPC messages retain the Arrow schema, including dictionaries. Ticket
+//! redemption transfers the same cursor ownership used by HTTP delivery.
 
-use arrow::ipc::writer::IpcWriteOptions;
+use std::{pin::Pin, sync::Arc, time::Duration};
+
+use arrow::{datatypes::SchemaRef, ipc::writer::IpcWriteOptions, record_batch::RecordBatch};
 use arrow_flight::{
     Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo,
     HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaAsIpc, SchemaResult, Ticket,
-    encode::FlightDataEncoderBuilder, error::FlightError, flight_descriptor::DescriptorType,
+    encode::{DictionaryHandling, FlightDataEncoderBuilder},
+    flight_descriptor::DescriptorType,
     flight_service_server::FlightService,
 };
-use futures::{Stream, StreamExt};
+use futures::{Stream, TryStreamExt};
+use prost::Message;
+use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status, Streaming};
 
+use super::response::ResponsePublication;
 use crate::contract::{
-    DeliveryChannel, ErrorKind, QueryCall, QueryClient, QueryIdentity, QueryRequest, QueryService,
-    ServiceError,
+    DeliveryChannel, ErrorKind, IngressRequestKind, QueryCall, QueryClient, QueryIdentity,
+    QueryRequest, QueryService, ServiceError,
+};
+use crate::{
+    encoding::fit_ipc_chunk,
+    limits::{
+        EncodedLimitExceeded, Reservation, ResultBudget, ResultLimits, hold_bytes, is_encoded_limit,
+    },
 };
 
 type FlightStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
+/// Read-only Arrow Flight service backed by a [`QueryService`] implementation.
 pub struct Flight {
     queries: Arc<dyn QueryService>,
+    requests: Arc<Semaphore>,
+    cursor_requests: Arc<Semaphore>,
+    encoding_workers: Arc<Semaphore>,
+    budget: Arc<ResultBudget>,
+    delivery_idle: Duration,
 }
 
 impl Flight {
+    /// Construct a standalone Flight adapter with default request and result limits.
     pub fn new(queries: Arc<dyn QueryService>) -> Self {
-        Self { queries }
+        Self::with_limits(
+            queries,
+            Arc::new(Semaphore::new(128)),
+            Arc::new(Semaphore::new(128)),
+            ResultBudget::new(ResultLimits::default()).unwrap(),
+            Duration::from_secs(30),
+        )
     }
+
+    pub(super) fn with_limits(
+        queries: Arc<dyn QueryService>,
+        requests: Arc<Semaphore>,
+        cursor_requests: Arc<Semaphore>,
+        budget: Arc<ResultBudget>,
+        delivery_idle: Duration,
+    ) -> Self {
+        Self {
+            queries,
+            requests,
+            cursor_requests,
+            encoding_workers: Arc::new(Semaphore::new(
+                std::thread::available_parallelism().map_or(1, |cores| cores.get()),
+            )),
+            budget,
+            delivery_idle,
+        }
+    }
+}
+
+async fn encode_on_worker<T: Send + 'static>(
+    workers: &Arc<Semaphore>,
+    work: impl FnOnce() -> Result<T, Status> + Send + 'static,
+) -> Result<T, Status> {
+    let permit = workers
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| Status::unavailable("Flight encoder unavailable"))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|error| Status::internal(error.to_string()))?
+}
+
+// The input contains at most one chunk. Arrow's encoder internally creates
+// its IPC/dictionary messages synchronously; collect just that bounded queue
+// on a blocking worker and retain its reservation until delivery ends.
+async fn encode_chunk(
+    workers: &Arc<Semaphore>,
+    budget: &Arc<ResultBudget>,
+    schema: SchemaRef,
+    batch: Option<(RecordBatch, usize, usize)>,
+    workspace_bytes: usize,
+) -> Result<(Vec<FlightData>, usize, Reservation), Status> {
+    let workspace = budget.reserve(workspace_bytes).map_err(query_error)?;
+    let limit = budget.limits.encoded_bytes;
+    let budget = budget.clone();
+    encode_on_worker(workers, move || {
+        let encode = |batch: Option<RecordBatch>| -> Result<Vec<FlightData>, Status> {
+            let encoder = FlightDataEncoderBuilder::new()
+                .with_schema(schema.clone())
+                .with_dictionary_handling(DictionaryHandling::Resend)
+                .with_max_flight_data_size(usize::MAX)
+                .build(futures::stream::iter(batch.into_iter().map(Ok)));
+            futures::executor::block_on(encoder.try_collect()).map_err(Status::from)
+        };
+        let (messages, rows) = match batch {
+            Some((batch, offset, preferred)) => {
+                fit_ipc_chunk(&batch, offset, preferred, &budget, |slice| {
+                    let messages = encode(Some(slice.clone()))?;
+                    if messages
+                        .iter()
+                        .skip(1)
+                        .any(|message| message.encoded_len() > limit)
+                    {
+                        return Err(EncodedLimitExceeded.into());
+                    }
+                    Ok(messages)
+                })
+                .map_err(|error| {
+                    if is_encoded_limit(&error) {
+                        Status::resource_exhausted("encoded Flight message exceeds result limit")
+                    } else if let Some(error) = error.downcast_ref::<ServiceError>() {
+                        query_error(error.clone())
+                    } else {
+                        error
+                            .downcast::<Status>()
+                            .unwrap_or_else(|error| Status::internal(error.to_string()))
+                    }
+                })?
+            }
+            None => (encode(None)?, 0),
+        };
+        Ok((messages, rows, workspace))
+    })
+    .await
 }
 
 fn query(descriptor: &FlightDescriptor) -> Result<QueryRequest, Status> {
@@ -56,7 +174,11 @@ fn query_error(error: ServiceError) -> Status {
 
 fn query_client<T>(request: &Request<T>) -> QueryClient {
     QueryClient::new(
-        request.remote_addr(),
+        request
+            .extensions()
+            .get::<super::connection::ConnectionInfo>()
+            .map(|info| info.peer)
+            .or_else(|| request.remote_addr()),
         request
             .metadata()
             .get("x-probe-client-id")
@@ -64,6 +186,16 @@ fn query_client<T>(request: &Request<T>) -> QueryClient {
         request
             .metadata()
             .get("user-agent")
+            .and_then(|value| value.to_str().ok()),
+    )
+    .with_trace_headers(
+        request
+            .metadata()
+            .get("traceparent")
+            .and_then(|value| value.to_str().ok()),
+        request
+            .metadata()
+            .get("tracestate")
             .and_then(|value| value.to_str().ok()),
     )
 }
@@ -88,6 +220,20 @@ fn with_query_metadata<T>(
     Ok(response)
 }
 
+fn charged_message(mut data: FlightData, budget: &Arc<ResultBudget>) -> Result<FlightData, Status> {
+    let bytes = data.encoded_len();
+    if bytes > budget.limits.encoded_bytes {
+        return Err(Status::resource_exhausted(
+            "encoded Flight message exceeds result limit",
+        ));
+    }
+    let reservation = Arc::new(budget.reserve(bytes).map_err(query_error)?);
+    data.data_header = hold_bytes(data.data_header, reservation.clone());
+    data.data_body = hold_bytes(data.data_body, reservation.clone());
+    data.app_metadata = hold_bytes(data.app_metadata, reservation);
+    Ok(data)
+}
+
 #[tonic::async_trait]
 impl FlightService for Flight {
     type HandshakeStream = FlightStream<HandshakeResponse>;
@@ -102,7 +248,16 @@ impl FlightService for Flight {
         &self,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
+        let _permit = self.requests.clone().try_acquire_owned().map_err(|_| {
+            self.queries
+                .ingress_rejected(IngressRequestKind::Submission, "flight");
+            Status::resource_exhausted("ingress request capacity exhausted")
+        })?;
         let client = query_client(&request);
+        let response_publication = request
+            .extensions()
+            .get::<Arc<ResponsePublication>>()
+            .cloned();
         let descriptor = request.into_inner();
         let cursor = self
             .queries
@@ -113,48 +268,112 @@ impl FlightService for Flight {
             })
             .await
             .map_err(query_error)?;
-        let info = match FlightInfo::new().try_with_schema(&cursor.schema) {
-            Ok(info) => info,
-            Err(error) => {
-                // Release the unadvertised cursor when a response cannot be encoded.
-                let _ = self.queries.claim_cursor(&cursor.token).await;
-                return Err(Status::internal(error.to_string()));
-            }
+        let schema = cursor.schema;
+        let token = cursor.token;
+        let mut info = encode_on_worker(&self.encoding_workers, move || {
+            Ok(FlightInfo::new()
+                .try_with_schema(&schema)
+                .map_err(|error| Status::internal(error.to_string()))?
+                .with_descriptor(descriptor)
+                .with_total_records(-1)
+                .with_total_bytes(-1)
+                .with_endpoint(FlightEndpoint::new().with_ticket(Ticket::new(token))))
+        })
+        .await?;
+        let size = info.encoded_len();
+        if size > self.budget.limits.encoded_bytes {
+            return Err(Status::resource_exhausted(
+                "encoded FlightInfo exceeds the configured byte limit",
+            ));
         }
-        .with_descriptor(descriptor)
-        .with_total_records(-1)
-        .with_total_bytes(-1);
-        with_query_metadata(
-            Response::new(
-                info.with_endpoint(FlightEndpoint::new().with_ticket(Ticket::new(cursor.token))),
-            ),
-            &cursor.identity,
-        )
+        info.schema = hold_bytes(
+            info.schema,
+            Arc::new(self.budget.reserve(size).map_err(query_error)?),
+        );
+        let response = with_query_metadata(Response::new(info), &cursor.identity)?;
+        if let Some(publication) = response_publication {
+            publication.set(cursor.publication);
+        } else {
+            cursor.publication.publish();
+        }
+        Ok(response)
     }
 
     async fn do_get(
         &self,
         request: Request<Ticket>,
     ) -> Result<Response<Self::DoGetStream>, Status> {
+        let permit = self
+            .cursor_requests
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                self.queries
+                    .ingress_rejected(IngressRequestKind::Cursor, "flight");
+                Status::resource_exhausted("ingress request capacity exhausted")
+            })?;
+        let budget = self.budget.clone();
+        let workers = self.encoding_workers.clone();
+        let idle = self.delivery_idle;
+        let connection_abort = request
+            .extensions()
+            .get::<super::connection::ConnectionInfo>()
+            .map(|info| info.abort.clone());
         let ticket = request.into_inner();
         let id = std::str::from_utf8(&ticket.ticket)
             .map_err(|_| Status::invalid_argument("invalid ticket"))?;
         let mut batches = self.queries.claim_cursor(id).await.map_err(query_error)?;
         let identity = batches.identity();
         let schema = batches.schema.clone();
-        let stream = async_stream::stream! {
-            while let Some(batch) = batches.source.next().await {
-                if let Ok(batch) = &batch {
-                    batches.source.delivered(DeliveryChannel::Flight, batch.num_rows(), 1);
-                }
-                yield batch.map_err(|error| FlightError::from(query_error(error)));
+        batches.source.begin_delivery(DeliveryChannel::Flight);
+        let stream = async_stream::try_stream! {
+            let _permit = permit;
+            let schema_workspace = schema.fields().len().saturating_mul(256).saturating_add(4096);
+            let (schema_messages, _, schema_guard) = encode_chunk(&workers, &budget, schema.clone(), None, schema_workspace).await?;
+            for message in schema_messages {
+                if batches.source.is_cancelled() { Err(Status::cancelled("query delivery cancelled"))?; }
+                yield charged_message(message, &budget)?;
             }
+            drop(schema_guard);
+            while let Some(batch) = batches.source.next().await {
+                let batch = batch.map_err(query_error)?;
+                let size = batch.get_array_memory_size();
+                let _batch = budget.reserve_batch(size).map_err(query_error)?;
+                let target = budget.limits.encoded_bytes.min(2 * 1024 * 1024);
+                let chunks = size.div_ceil(target).max(1);
+                let mut preferred = (batch.num_rows() / chunks).max(1);
+                let mut offset = 0;
+                while offset < batch.num_rows() {
+                    // Reserve the encoder's complete, single-chunk dictionary and
+                    // IPC queue before encoding. Resending dictionaries avoids
+                    // unbounded dictionary hydration and cross-batch retention.
+                    let workspace_bytes = size.saturating_mul(2).saturating_add(schema_workspace);
+                    let (messages, rows, workspace) = encode_chunk(&workers, &budget, schema.clone(), Some((batch.clone(), offset, preferred)), workspace_bytes).await?;
+                    // Each chunk has an independent dictionary tracker and emits
+                    // its own schema. The stream already emitted that schema.
+                    for message in messages.into_iter().skip(1) {
+                        if batches.source.is_cancelled() { Err(Status::cancelled("query delivery cancelled"))?; }
+                        yield charged_message(message, &budget)?;
+                    }
+                    drop(workspace);
+                    preferred = rows;
+                    offset += rows;
+                    batches.source.delivered(DeliveryChannel::Flight, rows, 1);
+                }
+                if batches.source.is_cancelled() { Err(Status::cancelled("query delivery cancelled"))?; }
+            }
+            batches.source.finish_delivery(DeliveryChannel::Flight);
         };
-        let stream = FlightDataEncoderBuilder::new()
-            .with_schema(schema)
-            .build(stream)
-            .map(|result| result.map_err(Status::from));
-        let stream: FlightStream<FlightData> = Box::pin(stream);
+        let stream: FlightStream<FlightData> = Box::pin(super::idle_stream::IdleStream::new(
+            stream,
+            idle,
+            connection_abort,
+            || {
+                Err(Status::deadline_exceeded(
+                    "Flight delivery idle deadline exceeded",
+                ))
+            },
+        ));
         with_query_metadata(Response::new(stream), &identity)
     }
 
@@ -162,8 +381,13 @@ impl FlightService for Flight {
         &self,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<SchemaResult>, Status> {
+        let _permit = self.requests.clone().try_acquire_owned().map_err(|_| {
+            self.queries
+                .ingress_rejected(IngressRequestKind::Metadata, "flight");
+            Status::resource_exhausted("ingress request capacity exhausted")
+        })?;
         let client = query_client(&request);
-        let schema = self
+        let description = self
             .queries
             .schema(QueryCall {
                 request: query(request.get_ref())?,
@@ -172,9 +396,23 @@ impl FlightService for Flight {
             })
             .await
             .map_err(query_error)?;
-        let result = SchemaResult::try_from(SchemaAsIpc::new(&schema, &IpcWriteOptions::default()))
-            .map_err(|error| Status::internal(error.to_string()))?;
-        Ok(Response::new(result))
+        let schema = description.schema;
+        let mut result = encode_on_worker(&self.encoding_workers, move || {
+            SchemaResult::try_from(SchemaAsIpc::new(&schema, &IpcWriteOptions::default()))
+                .map_err(|error| Status::internal(error.to_string()))
+        })
+        .await?;
+        let size = result.encoded_len();
+        if size > self.budget.limits.encoded_bytes {
+            return Err(Status::resource_exhausted(
+                "encoded schema exceeds the configured byte limit",
+            ));
+        }
+        result.schema = hold_bytes(
+            result.schema,
+            Arc::new(self.budget.reserve(size).map_err(query_error)?),
+        );
+        with_query_metadata(Response::new(result), &description.identity)
     }
 
     async fn handshake(

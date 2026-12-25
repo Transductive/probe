@@ -13,6 +13,10 @@ x-client: &client
   environment: *storage-env
 
 services:
+  glue:
+    profiles: [glue]
+    image: motoserver/moto:5.1.20@sha256:d2711655244df58411ce0be34236c95736390db17886370d21e12ae2b1e36f79
+
   rustfs:
     image: rustfs/rustfs:1.0.0-alpha.81
     environment:
@@ -72,8 +76,12 @@ services:
       PROBE_POOL_SIZE: 2
       PROBE_ENGINE_CPU_THREADS: 1
       PROBE_INLINE_ROWS: 100
+      PROBE_STORAGE_BREAKER_FAILURES: 1
+      PROBE_STORAGE_BREAKER_COOLDOWN_MS: 3000
+      PROBE_STORAGE_CALL_TIMEOUT_MS: 3000
       PROBE_CATALOG_CONFIG: /etc/probe/catalogs.json
       OTEL_EXPORTER_OTLP_ENDPOINT:
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:
       OTEL_METRIC_EXPORT_INTERVAL: 1000
       OTEL_RESOURCE_ATTRIBUTES:
     volumes:
@@ -84,6 +92,25 @@ services:
 
   smoke:
     <<: *client
+    environment:
+      <<: *storage-env
+      PROBE_SMOKE_TEMPO_URL:
     command: ["verify"]
     depends_on:
       - probe
+
+  tempo:
+    profiles: [tracing]
+    image: grafana/tempo:2.10.11
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes:
+      - ../tempo.yaml:/etc/tempo.yaml:ro
+
+  collector:
+    profiles: [tracing]
+    image: otel/opentelemetry-collector-contrib:0.167.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ../otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    depends_on:
+      - tempo

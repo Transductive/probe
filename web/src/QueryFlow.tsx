@@ -16,6 +16,7 @@ import {
   Server,
 } from "lucide-react";
 import type { CSSProperties } from "react";
+import { isQueryActive } from "./types";
 import type {
   AdminSnapshot,
   Engine,
@@ -82,8 +83,11 @@ export const engineName = (id: number) =>
   `Engine ${String(id + 1).padStart(2, "0")}`;
 const belongsToEngine = (activity: QueryActivity, engine: Engine) =>
   activity.engine_uuid ? activity.engine_uuid === engine.uuid : activity.engine_id === engine.id;
-export const transportName = (id: string) =>
-  transports.find((transport) => transport.id === id)?.title ?? id;
+export const baseTransport = (id: string) => id.replace(/_schema$/, "");
+export const transportName = (id: string) => {
+  const name = transports.find((transport) => transport.id === baseTransport(id))?.title ?? id;
+  return id.endsWith("_schema") ? `${name} · Schema Only` : name;
+};
 const PULSE_MS = 3800;
 
 export function eventLabel(event: ObservedFlowEvent) {
@@ -91,6 +95,10 @@ export function eventLabel(event: ObservedFlowEvent) {
     return `${format.format(event.batches)} Batch${event.batches === 1 ? "" : "es"} Produced`;
   if (event.kind === "delivery")
     return `${transportName(event.channel)} Output`;
+  if (event.query.delivery_status === "interrupted" || event.query.delivery_status === "abandoned")
+    return `Delivery ${formatEnumLabel(event.query.delivery_status)}`;
+  if (event.query.status === "completed" && event.query.delivery_status && event.query.delivery_status !== "not_started")
+    return event.query.delivery_status === "completed" ? "Delivery Completed" : `Execution Completed · Delivery ${formatEnumLabel(event.query.delivery_status)}`;
   if (event.query.status === "planning") return "Assigned";
   if (event.query.status === "awaiting_cursor") return "Cursor Pending";
   return formatEnumLabel(event.query.status);
@@ -142,6 +150,8 @@ function QueryTile({
 }
 
 function eventTone(event: ObservedFlowEvent) {
+  if (event.query.delivery_status === "interrupted" || event.query.delivery_status === "abandoned")
+    return "error";
   if (event.kind === "delivery" || event.query.status === "completed")
     return "success";
   if (
@@ -204,6 +214,8 @@ function EngineStorage({ engine }: { engine: Engine }) {
       <div className="resource-section-title"><MemoryStick size={13} /> Engine Memory &amp; Caches</div>
       <dl className="engine-resource-readings">
         <ResourceReading label="Result Buffers" value={resourceBytes(engine.buffered_result_bytes)} />
+        {storage?.io_limit ? <ResourceReading label="Storage I/O" value={`${storage.io_in_flight ?? 0} / ${storage.io_limit}`} /> : null}
+        {storage?.io_waiting !== undefined && <ResourceReading label="Storage I/O Waiting" value={format.format(storage.io_waiting)} />}
         {storage && ([
           ["File Metadata", storage.metadata_cache],
           ["Statistics", storage.statistics_cache],
@@ -371,9 +383,21 @@ function PoolResources({ snapshot }: { snapshot: AdminSnapshot }) {
         <dl className="engine-resource-readings pool-total-readings">
           <ResourceReading label="Reserved Memory" value={`${resourceBytes(resources.datafusion_reserved_bytes)} / ${resourceLimit(resources.datafusion_memory_limit_bytes)}`} />
           <ResourceReading label="Result Buffers" value={resourceBytes(resources.buffered_result_bytes)} />
+          {snapshot.result_memory && <ResourceReading label="Shared Result Budget" value={`${resourceBytes(snapshot.result_memory.reserved_bytes)} / ${resourceLimit(snapshot.result_memory.limit_bytes)}`} />}
           <ResourceReading label="Memory Caches" value={`${resourceBytes(cacheBytes)} / ${resourceLimit(cacheLimit)}`} />
-          <ResourceReading label="Spill / Engine Limits" value={storage.spilling_enabled ? `${resourceBytes(storage.spill_bytes)} / ${resourceLimit(storage.spill_limit_bytes)}` : "Disabled"} title="Sum of configured per-engine spill limits; underlying filesystem capacity may be shared." />
+          <ResourceReading label="Pool Spill / Budget" value={storage.spilling_enabled ? `${resourceBytes(storage.spill_bytes)} / ${resourceLimit(resources.disk?.spill_budget_bytes ?? storage.spill_limit_bytes)}` : "Disabled"} />
+          {resources.disk && <>
+            <ResourceReading label="Spill Headroom" value={resourceBytes(resources.disk.spill_headroom_bytes)} />
+            {resources.disk.spill_admission_limit_bytes !== undefined && <ResourceReading label="Spill Admission Limit" value={resourceBytes(resources.disk.spill_admission_limit_bytes)} />}
+            {resources.disk.spill_admission_headroom_bytes !== undefined && <ResourceReading label="Spill Admission Headroom" value={resourceBytes(resources.disk.spill_admission_headroom_bytes)} />}
+            <ResourceReading label="Filesystem Available" value={`${resourceBytes(resources.disk.filesystem_available_bytes)} / ${resourceBytes(resources.disk.filesystem_capacity_bytes)}`} />
+            <ResourceReading label="Minimum Free Space" value={resourceBytes(resources.disk.minimum_free_bytes)} />
+          </>}
           <ResourceReading label="Active Spill Files" value={format.format(storage.spill_files)} />
+          {storage.io_limit ? <ResourceReading label="Pool Storage I/O" value={`${storage.io_in_flight ?? 0} / ${storage.io_limit}`} /> : null}
+          {storage.io_waiting !== undefined && <ResourceReading label="Storage I/O Waiting" value={format.format(storage.io_waiting)} />}
+          {storage.io_shared_waiting !== undefined && <ResourceReading label="Shared Storage Waiting" value={format.format(storage.io_shared_waiting)} />}
+          {storage.io_circuits_open !== undefined && <ResourceReading label="Open Storage Circuits" value={format.format(storage.io_circuits_open)} />}
         </dl>
       </div>
     </section>
@@ -576,9 +600,8 @@ export default function QueryFlow({
     (sum, item) => sum + item.batches,
     0,
   );
-  const activeQueries = (traffic.active ?? traffic.recent).filter((query) =>
-    activeStatuses.includes(query.status),
-  );
+  const activeQueries = (traffic.active ?? traffic.recent).filter(isQueryActive);
+  const awaitingDelivery = activeQueries.filter((query) => !activeStatuses.includes(query.status));
   const queued = activeQueries.filter((query) => query.status === "queued");
   return (
     <section className="flow-panel">
@@ -610,23 +633,25 @@ export default function QueryFlow({
               <div className="tree-heading-label">
                 <ArrowDownToLine size={17} />
                 <h3>Ingress</h3>
-                <span className="tree-subtitle">API Requests</span>
+                <span className="tree-subtitle">Query Requests</span>
               </div>
               <div className="tree-heading-total">
-                <strong>{format.format(traffic.submitted)}</strong>
-                <span>received</span>
+                <strong>{format.format(snapshot.workload ? snapshot.workload.counters.submitted + (snapshot.workload.metadata?.submitted ?? 0) : traffic.submitted)}</strong>
+                <span>Received</span>
+                {snapshot.workload?.counters.ingress_query_rejected !== undefined && <small>{format.format(snapshot.workload.counters.ingress_query_rejected)} Rejected at Ingress</small>}
+                {snapshot.workload?.metadata && <small>{format.format(snapshot.workload.metadata.active)} Metadata Active · {format.format(snapshot.workload.metadata.queued)} Queued</small>}
               </div>
             </div>
             <div className="tree-ingress-ports">
               {transports.map(({ id, title: name, icon: Icon }) => {
                 const active = activeQueries.filter(
-                  (query) => query.transport === id,
+                  (query) => baseTransport(query.transport) === id,
                 ).length;
                 const pulse = recent.some(
                   (event) =>
                     event.kind === "state" &&
                     event.query.status === "received" &&
-                    event.query.transport === id,
+                    baseTransport(event.query.transport) === id,
                 );
                 return (
                   <div
@@ -723,6 +748,10 @@ export default function QueryFlow({
                 <small>Rejected</small>
                 <b>{format.format(admission.rejected)}</b>
               </div>
+              {admission.client_queue_capacity !== undefined && <div>
+                <small>Queue Limit Per Client</small>
+                <b>{format.format(admission.client_queue_capacity)}</b>
+              </div>}
             </div>
             {queued.length > 0 && (
               <div className="tree-tile-row tree-queued-tiles">
@@ -789,7 +818,7 @@ export default function QueryFlow({
             </div>
             <div>
               <strong>{format.format(traffic.completed)}</strong>
-              <small>Completed</small>
+              <small>Execution Completed</small>
             </div>
             <div>
               <strong className={snapshot.pending_cursors ? "amber-text" : ""}>
@@ -798,6 +827,7 @@ export default function QueryFlow({
               <small>Pending Cursors</small>
             </div>
           </article>
+          {awaitingDelivery.length > 0 && <div className="tree-tile-row tree-delivery-tiles">{awaitingDelivery.map((query) => <QueryTile key={query.id} query={query} onInspect={onInspect} />)}</div>}
           <Branches
             label="output"
             branches={outputBranches}
@@ -828,6 +858,7 @@ export default function QueryFlow({
                     <b>{format.format(stats?.batches ?? 0)} batches</b>
                   </div>
                   <small className="muted">{formats}</small>
+                  {stats?.completed !== undefined && <small className="muted">{format.format(stats.completed)} Complete · {format.format(stats.interrupted ?? 0)} Interrupted</small>}
                   {latest && (
                     <div className="tree-output-event">
                       <QueryTile query={latest.query} onInspect={onInspect} />

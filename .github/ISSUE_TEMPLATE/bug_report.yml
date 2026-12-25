@@ -1,0 +1,64 @@
+name: Bug Report
+description: Report a reproducible issue with Probe
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Include a minimal reproduction using synthetic data or a sanitized query.
+        Remove credentials, tokens, customer data, and internal URLs from logs and screenshots.
+  - type: input
+    id: version
+    attributes:
+      label: Probe Version
+      placeholder: v0.0.1-alpha
+    validations:
+      required: true
+  - type: dropdown
+    id: catalog
+    attributes:
+      label: Catalog
+      options:
+        - AWS Glue
+        - Iceberg REST
+        - Built-in Local
+        - Other / Not Applicable
+    validations:
+      required: true
+  - type: dropdown
+    id: interface
+    attributes:
+      label: Interface
+      options:
+        - HTTP SQL / Cursor
+        - GraphQL Query / Subscription
+        - Arrow Flight
+        - Admin Console
+        - Catalog Management
+        - Admission / Engine Pool
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Deployment method, object storage, operating system, and relevant resource or engine settings.
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to Reproduce
+      description: Include the smallest reproducible sanitized SQL or API request where applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected and Actual Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: Sanitized error messages, Query Inspector details, metrics, or screenshots.

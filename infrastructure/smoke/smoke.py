@@ -3,6 +3,8 @@ import json
 import os
 import sys
 import time
+import uuid
+import threading
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
@@ -128,17 +130,67 @@ def check_rows(batches, protocol):
 
 
 def verify_http():
-    with request(f"{PROBE}/v1/query", query(FILTERED, response_type="arrow")) as response:
+    trace_id = uuid.uuid4().hex
+    parent_id = uuid.uuid4().hex[:16]
+    with request(f"{PROBE}/v1/query", query(FILTERED, response_type="arrow"), headers={"traceparent": f"00-{trace_id}-{parent_id}-01"}) as response:
         check(response.status == 202, "Expected an HTTP cursor for the large scan")
-        cursor = json.load(response)["cursor_url"]
+        result = json.load(response)
+        cursor = result["cursor_url"]
     with request(f"{PROBE}{cursor}") as response:
         check_rows((batch.to_pylist() for batch in pa.ipc.open_stream(response)), "HTTP Arrow cursor")
+    detail = read_json(f"{PROBE}/v1/admin/queries/{result['query_id']}")
+    profile = detail["profile"]
+    check(profile["finalized"], "Query profile was not finalized")
+    check("IcebergTableScan" in profile["physical_plan"], "Profile omitted its physical scan")
+    scan = profile["iceberg_scans"][0]
+    check(scan["catalog"] == "polaris" and scan["table"] == "events", "Incorrect Iceberg table provenance")
+    check(isinstance(scan["snapshot_id"], str) and scan["snapshot_id"], "Snapshot ID must retain its exact digits")
+    check(scan["files_selected"] == 1 and scan["files_pruned"] == 1, f"Unexpected file pruning metrics: {scan}")
+    check(scan["bytes_read"] > 0, "Iceberg storage read metric was not captured")
+    print(f"Profile: snapshot {scan['snapshot_id']}, {scan['bytes_read']:,} bytes read, one data file pruned")
+    if tempo := os.environ.get("PROBE_SMOKE_TEMPO_URL"):
+        check(detail["trace_id"] == trace_id and detail["trace_sampled"], "W3C query trace propagation failed")
+        expected = {"probe.query", "probe.query.admission", "probe.query.planning", "probe.catalog.call", "probe.query.execution", "probe.iceberg.scan", "probe.iceberg.plan_files", "probe.iceberg.read", "probe.query.delivery"}
+        deadline = time.monotonic() + 35
+        while True:
+            try:
+                trace = read_json(f"{tempo}/api/traces/{trace_id}")
+                spans = [span for batch in trace.get("batches", []) for scope in batch.get("scopeSpans", []) for span in scope.get("spans", [])]
+                names = {span["name"] for span in spans}
+                if expected <= names:
+                    by_name = {span["name"]: span for span in spans}
+                    check(by_name["probe.query"]["parentSpanId"] == base64.b64encode(bytes.fromhex(parent_id)).decode() or by_name["probe.query"]["parentSpanId"] == parent_id, "Root span lost remote parent")
+                    parents = {
+                        "probe.query.admission": "probe.query",
+                        "probe.query.planning": "probe.query",
+                        "probe.query.execution": "probe.query",
+                        "probe.query.delivery": "probe.query",
+                        "probe.catalog.call": "probe.query.planning",
+                        "probe.iceberg.scan": "probe.query.execution",
+                        "probe.iceberg.plan_files": "probe.iceberg.scan",
+                        "probe.iceberg.read": "probe.iceberg.scan",
+                    }
+                    for child, parent in parents.items():
+                        check(by_name[child]["parentSpanId"] == by_name[parent]["spanId"], f"Incorrect span parent for {child}")
+                    read_attrs = {attribute["key"]: attribute["value"] for attribute in by_name["probe.iceberg.read"]["attributes"]}
+                    check(int(read_attrs["probe.iceberg.bytes_read"]["intValue"]) > 0, "Trace omitted Iceberg read bytes")
+                    print(f"Tempo: {len(spans)} spans across query, metadata, file planning, storage, and delivery")
+                    break
+            except HTTPError as error:
+                if error.code != 404:
+                    raise
+            check(time.monotonic() < deadline, "Timed out waiting for complete query trace in Tempo")
+            time.sleep(1)
 
 
 def verify_flight():
     descriptor = flight.FlightDescriptor.for_command(json.dumps(query(FILTERED)).encode())
     options = flight.FlightCallOptions(timeout=30)
     with flight.FlightClient("grpc://probe:50051") as client:
+        before = read_json(f"{PROBE}/engines")["workload"]
+        client.get_schema(descriptor, options)
+        after = read_json(f"{PROBE}/engines")["workload"]
+        check(after["metadata"]["completed"] - before["metadata"]["completed"] == 1 and after["counters"]["submitted"] == before["counters"]["submitted"], "Flight schema polluted SQL workload counters")
         info = client.get_flight_info(descriptor, options)
         reader = client.do_get(info.endpoints[0].ticket, options)
         check_rows((chunk.data.to_pylist() for chunk in reader), "Arrow Flight")
@@ -211,7 +263,129 @@ def verify():
     verify_flight()
     verify_subscription()
     verify_pruning()
+    limited = read_json(f"{PROBE}/v1/query", query(FILTERED + " LIMIT 1"))
+    check(len(limited["rows"]) == 1 and limited["rows"][0]["region"] == "hot" and limited["rows"][0]["id"] in EXPECTED, "Pushed-down Iceberg limit returned incorrect records")
+    print("Verified pushed-down Iceberg LIMIT with native batch iteration")
+
+
+def verify_glue():
+    """Exercise the real Glue SDK catalog and S3 reads using disposable endpoints."""
+    wait_for(f"{PROBE}/health")
+    wait_for("http://glue:5000/")
+    catalog = read_json(f"{PROBE}/v1/catalogs", {
+        "name": "glue_smoke",
+        "kind": "glue",
+        "properties": {
+            "uri": "http://glue:5000",
+            "warehouse": f"s3://{BUCKET}",
+            "region_name": os.environ["AWS_REGION"],
+            "aws_access_key_id": os.environ["AWS_ACCESS_KEY_ID"],
+            "aws_secret_access_key": os.environ["AWS_SECRET_ACCESS_KEY"],
+            "s3.endpoint": "http://rustfs:9000",
+            "s3.path-style-access": "true",
+        },
+    })
+    check(catalog["name"] == "glue_smoke", "Glue catalog registration failed")
+    databases = f"{PROBE}/v1/catalogs/glue_smoke/databases"
+    read_json(databases, {"name": "smoke"})
+    check("smoke" in read_json(databases)["databases"], "Glue namespace discovery failed")
+
+    # Register the latest real Iceberg metadata from the existing seeded table.
+    # The data still resides in RustFS and includes a V2 position delete.
+    metadata = storage().get_file_info(fs.FileSelector(f"{BUCKET}/smoke/events/metadata"))
+    candidates = sorted(item.path for item in metadata if item.path.endswith(".metadata.json"))
+    check(bool(candidates), "Fixture did not contain Iceberg metadata")
+    tables = f"{databases}/smoke/tables"
+    read_json(tables, {"name": "events", "metadata_location": f"s3://{candidates[-1]}"})
+    check("events" in read_json(tables)["tables"], "Glue table discovery failed")
+
+    with request(f"{PROBE}/v1/query", {
+        "catalog": "glue_smoke", "database": "smoke", "sql": FILTERED,
+        "response_type": "arrow", "stream": True,
+    }) as response:
+        query_id = response.headers["X-Probe-Query-Id"]
+        check_rows((batch.to_pylist() for batch in pa.ipc.open_stream(response)), "AWS Glue SDK / S3")
+    profile = read_json(f"{PROBE}/v1/admin/queries/{query_id}")["profile"]
+    scan = profile["iceberg_scans"][0]
+    check(scan["catalog"] == "glue_smoke" and scan["files_selected"] == 1 and scan["files_pruned"] == 1, f"Unexpected Glue scan provenance or pruning: {scan}")
+    print("Verified Glue catalog registration, namespace and table discovery, Iceberg S3 reads, partition pruning, and position deletes with emulated AWS services")
+
+
+def prepare_outage():
+    tickets = []
+    with flight.FlightClient("grpc://probe:50051") as client:
+        for _ in range(2):
+            info = client.get_flight_info(flight.FlightDescriptor.for_command(json.dumps(query(FILTERED)).encode()), flight.FlightCallOptions(timeout=30))
+            tickets.append(info.endpoints[0].ticket.ticket.decode())
+    print(json.dumps(tickets))
+
+
+def storage_circuit():
+    catalogs = read_json(f"{PROBE}/v1/catalogs")["catalogs"]
+    return next(item["storage_circuit"] for item in catalogs if item["name"] == "polaris")
+
+
+def wait_until(predicate, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(0.025)
+    raise RuntimeError("Timed out waiting for storage regression condition")
+
+
+def verify_outage():
+    first, second = json.loads(os.environ["PROBE_SMOKE_OUTAGE_TICKETS"])
+    failures = []
+
+    def claim(ticket):
+        try:
+            with request(f"{PROBE}/v1/cursors/{ticket}") as response:
+                response.read()
+        except Exception as error:
+            failures.append(error)
+
+    def active_io_query():
+        snapshot = read_json(f"{PROBE}/v1/admin")
+        if snapshot["resources"]["storage"]["io_in_flight"] > 0:
+            return next((item["id"] for item in snapshot["traffic"]["active"] if item["status"] == "streaming" and item["catalog"] == "polaris"), None)
+
+    worker = threading.Thread(target=claim, args=(first,), daemon=True)
+    worker.start()
+    query_id = wait_until(active_io_query, timeout=2)
+    read_json(f"{PROBE}/v1/admin/queries/{query_id}/cancel", method="POST")
+    worker.join(timeout=5)
+    check(not worker.is_alive(), "Cancelled Iceberg read held its transport open")
+    wait_until(lambda: read_json(f"{PROBE}/v1/admin")["resources"]["storage"]["io_in_flight"] == 0)
+    check(storage_circuit()["state"] == "closed", "Cancellation tripped the storage breaker")
+
+    previous_failures = len(failures)
+    claim(second)
+    check(len(failures) > previous_failures, "Storage outage unexpectedly delivered a successful result")
+    check(storage_circuit()["state"] == "open", "Storage timeout failed to open its circuit")
+    try:
+        read_json(f"{PROBE}/v1/query", query(FILTERED))
+    except HTTPError as error:
+        check(error.code == 503, f"Open storage circuit returned {error.code}")
+    else:
+        raise RuntimeError("Open storage circuit admitted a new query")
+    result = read_json(f"{PROBE}/v1/query", {"catalog":"local", "database":"public", "sql":"SELECT 42 AS n"})
+    check(result["rows"] == [{"n":42}], "Storage outage blocked healthy local queries")
+    print("Verified cancellation, storage I/O permit release, open circuit rejection, and healthy catalog isolation")
+
+
+def verify_recovery():
+    wait_until(lambda: storage_circuit()["state"] != "open")
+    def recovered():
+        try:
+            result = read_json(f"{PROBE}/v1/query", query(FILTERED + " AND id IN (6, 7, 8) ORDER BY id"))
+        except HTTPError:
+            return False
+        return result.get("rows") == [{"id":6, "region":"hot"}, {"id":8, "region":"hot"}] and storage_circuit()["state"] == "closed"
+    wait_until(recovered, timeout=15)
+    print("Verified storage breaker recovery after RustFS resumed")
 
 
 if __name__ == "__main__":
-    {"bootstrap": bootstrap, "verify": verify}[sys.argv[1]]()
+    {"bootstrap": bootstrap, "verify": verify, "verify-glue": verify_glue, "prepare-outage": prepare_outage, "verify-outage": verify_outage, "verify-recovery": verify_recovery}[sys.argv[1]]()

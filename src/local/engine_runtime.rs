@@ -1,3 +1,8 @@
+//! Dedicated Tokio runtime and worker-thread CPU accounting for each engine.
+//!
+//! Thread CPU clocks provide per-engine attribution while backend resource sampling
+//! captures shared process and container constraints.
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},

@@ -1,0 +1,11 @@
+# Attach a pre-provisioned filesystem or quota-controlled directory for spill files.
+services:
+  probe:
+    environment:
+      PROBE_SPILL_DIR: /var/lib/probe-spill
+    volumes:
+      - type: bind
+        source: ${PROBE_SPILL_HOST_DIR:?Set PROBE_SPILL_HOST_DIR to a writable dedicated spill filesystem}
+        target: /var/lib/probe-spill
+        bind:
+          create_host_path: false

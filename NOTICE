@@ -1,0 +1,7 @@
+Probe
+Copyright 2026 Transductive
+
+Licensed under the Apache License, Version 2.0.
+
+This project contains the Apache Arrow Flight protocol definition. Its original
+license and notice are retained under web/public/docs/flight/.

@@ -1,3 +1,8 @@
+//! Probe executable composition and graceful shutdown.
+//!
+//! Wire the embedded backend to the shared ingress, start fleet polling, then
+//! coordinate admission drain, result delivery, server shutdown, and telemetry flush.
+
 mod settings;
 mod telemetry;
 
@@ -45,19 +50,13 @@ async fn main() -> Result<()> {
         backend.clone(),
         settings.admin,
     )
+    .with_result_budget(backend.result_budget())
+    .with_limits(settings.ingress_limits)?
+    .with_websocket_origins(&settings.websocket_origins)?
     .with_backend_monitor(monitor.clone());
     let polling = tokio::spawn({
         let monitor = monitor.clone();
         async move { monitor.run().await }
-    });
-
-    let maintenance = backend.clone();
-    let janitor = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(250));
-        loop {
-            interval.tick().await;
-            maintenance.maintain();
-        }
     });
 
     let close = CancellationToken::new();
@@ -67,27 +66,38 @@ async fn main() -> Result<()> {
         shutdown_signal().await.context("shutdown signal")?;
         backend.start_draining();
         tracing::info!(?drain_timeout, "Draining Probe");
-        if tokio::time::timeout(drain_timeout, backend.wait_for_idle())
-            .await
-            .is_err()
-        {
+        let deadline = tokio::time::Instant::now() + drain_timeout;
+        let idle = async {
+            loop {
+                backend.wait_for_idle().await;
+                if !ingress.work_in_flight()
+                    && !backend.has_pending_cursors()
+                    && !backend.has_pending_catalog_writes()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        if tokio::time::timeout_at(deadline, idle).await.is_err() {
             tracing::warn!("Drain deadline reached, cancelling remaining queries");
             backend.cancel_running();
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(deadline)
     };
     tokio::pin!(servers);
     let result = tokio::select! {
         result = &mut servers => result,
         result = drain => {
             close.cancel();
-            // Bound transport shutdown since peers may leave connections idle.
-            let closed = tokio::time::timeout(Duration::from_secs(1), &mut servers).await;
-            result.and(closed.unwrap_or(Ok(())))
+            // Use the remaining drain budget for closing connections after all
+            // engine and result work has completed. Bound forced cleanup as well.
+            let remaining = result.as_ref().map_or(Duration::ZERO, |deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
+            let closed = tokio::time::timeout(remaining.max(Duration::from_secs(1)), &mut servers).await;
+            result.map(|_| ()).and(closed.unwrap_or(Ok(())))
         }
     };
 
-    janitor.abort();
     polling.abort();
     let _ = polling.await;
     monitor.persist().await;

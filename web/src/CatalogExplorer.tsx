@@ -11,12 +11,14 @@ import {
   RefreshCw,
   Search,
   Table2,
+  Trash2,
   type LucideIcon,
 } from "lucide-react";
 import CatalogDialog from "./CatalogDialog";
 import {
   catalogsUrl,
   databasesUrl,
+  requestJson,
   tablesUrl,
   type CatalogSummary,
   type CreateTarget,
@@ -117,6 +119,7 @@ export default function CatalogExplorer() {
   const [tableFilter, setTableFilter] = useState("");
   const [dialog, setDialog] = useState<CreateTarget>();
   const [notice, setNotice] = useState("");
+  const [removing, setRemoving] = useState(false);
 
   const catalogs = useCollection<{ catalogs: CatalogSummary[] }>(
     catalogsUrl,
@@ -126,7 +129,7 @@ export default function CatalogExplorer() {
   const catalog =
     catalogList.find((item) => item.name === catalogChoice) ?? catalogList[0];
   const databases = useCollection<{ databases: string[] }>(
-    catalog ? databasesUrl(catalog.name) : undefined,
+    catalog && catalog.ready !== false ? databasesUrl(catalog.name) : undefined,
     revision,
   );
   const databaseList = databases.data?.databases ?? [];
@@ -142,7 +145,24 @@ export default function CatalogExplorer() {
   const filteredTables = tableList.filter((name) =>
     name.toLowerCase().includes(tableFilter.trim().toLowerCase()),
   );
-  const writable = !!catalog && catalog.kind !== "local";
+  const writable = !!catalog && catalog.kind !== "local" && catalog.ready !== false;
+
+  async function removeCatalog() {
+    if (!catalog || catalog.source !== "runtime" || removing) return;
+    if (!window.confirm(`Remove the Probe registration for "${catalog.name}"? Its Iceberg data will be retained.`)) return;
+    setRemoving(true);
+    try {
+      await requestJson<void>(`${catalogsUrl}/${encodeURIComponent(catalog.name)}`, { method: "DELETE" });
+      setNotice(`Catalog "${catalog.name}" Removed.`);
+      setCatalogChoice(undefined);
+      setDatabaseChoice(undefined);
+      refresh();
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Catalog Removal Failed.");
+    } finally {
+      setRemoving(false);
+    }
+  }
 
   function refresh() {
     setRevision((value) => value + 1);
@@ -217,6 +237,11 @@ export default function CatalogExplorer() {
           title="Catalogs"
           icon={Layers3}
           count={catalogs.data?.catalogs.length}
+          action={catalog?.source === "runtime" && (
+            <button type="button" className="catalog-add-button" disabled={removing} onClick={() => void removeCatalog()} title="Remove Selected Catalog Registration">
+              <Trash2 size={15} /> <span>Remove</span>
+            </button>
+          )}
         >
           <CollectionStatus
             resource={catalogs}
@@ -239,7 +264,7 @@ export default function CatalogExplorer() {
                   </span>
                   <span className="catalog-row-main">
                     <strong title={item.name}>{item.name}</strong>
-                    <small>{kindLabels[item.kind]}</small>
+                    <small>{kindLabels[item.kind]}{item.ready === false ? " · Reconnecting" : item.circuit ? ` · ${({ closed: "Circuit Closed", open: "Circuit Open", half_open: "Half-Open", disabled: "Breaker Disabled" })[item.circuit.state]}` : ""}{item.storage_circuit?.state === "open" ? " · Storage Circuit Open" : ""}</small>
                   </span>
                   <span className="catalog-source">
                     {sourceLabels[item.source]}
@@ -279,7 +304,7 @@ export default function CatalogExplorer() {
             resource={databases}
             loadingLabel="Loading databases…"
             emptyLabel={
-              catalog ? "No databases in this catalog." : "Select a catalog."
+              catalog?.ready === false ? "Catalog Unavailable. Automatic Reconnection Is In Progress." : catalog ? "No databases in this catalog." : "Select a catalog."
             }
             empty={databaseList.length === 0}
             retry={refresh}
@@ -307,6 +332,18 @@ export default function CatalogExplorer() {
           {catalog?.kind === "local" && (
             <div className="catalog-panel-note">
               Built-in development catalog · read-only
+            </div>
+          )}
+          {catalog?.circuit && (
+            <div className="catalog-panel-note">
+              Metadata Calls {catalog.circuit.in_flight} / {catalog.circuit.max_in_flight} · Failures {catalog.circuit.consecutive_failures} / {catalog.circuit.failure_threshold}
+              {catalog.circuit.state === "open" && ` · Retry In ${Math.ceil((catalog.circuit.retry_after_ms ?? 0) / 1000)}s`}
+            </div>
+          )}
+          {catalog?.storage_circuit && (
+            <div className="catalog-panel-note">
+              Storage Calls {catalog.storage_circuit.in_flight} / {catalog.storage_circuit.max_in_flight} · {({ closed: "Circuit Closed", open: "Circuit Open", half_open: "Half-Open", disabled: "Breaker Disabled" })[catalog.storage_circuit.state]}
+              {catalog.storage_circuit.state === "open" && ` · Retry In ${Math.ceil((catalog.storage_circuit.retry_after_ms ?? 0) / 1000)}s`}
             </div>
           )}
         </Panel>

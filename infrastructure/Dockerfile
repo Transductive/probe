@@ -1,14 +1,19 @@
-# syntax=docker/dockerfile:1
-FROM node:24-bookworm-slim AS ui
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+FROM node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS ui-source
 WORKDIR /web
 ENV CI=true SCARF_ANALYTICS=false NODE_OPTIONS=--max-old-space-size=4096
 RUN npm install --global pnpm@11.25.0
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN --mount=type=cache,target=/pnpm/store pnpm install --frozen-lockfile --store-dir=/pnpm/store
 COPY web/ ./
+
+FROM ui-source AS ui-check
+RUN pnpm exec tsc --noEmit && node --test test/*.test.mjs
+
+FROM ui-source AS ui
 RUN pnpm build
 
-FROM rust:1.100.1-bookworm AS rust-source
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS rust-source
 WORKDIR /work
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
@@ -21,6 +26,21 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo test --locked --no-default-features --lib -j 2 && \
     cargo test --locked --no-default-features --features monitor --lib -j 2
 
+FROM rust-source AS lint
+RUN rustup component add rustfmt clippy && cargo fmt --all --check
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/work/target \
+    cargo clippy --locked --all-targets --all-features -j 2 -- -D warnings
+
+FROM rust-source AS rust-docs
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/work/target \
+    RUSTDOCFLAGS="-D warnings -D missing_docs" cargo doc --locked --no-deps --lib --all-features --document-private-items -j 2 && \
+    cp -a target/doc /docs
+
+FROM scratch AS docs
+COPY --from=rust-docs /docs/ /
+
 FROM rust-source AS build
 ARG PROBE_BUILD_PROFILE=release
 ARG PROBE_BUILD_JOBS=4
@@ -30,7 +50,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     if [ "$PROBE_BUILD_PROFILE" = dev ]; then cp target/debug/probe /probe; else cp "target/$PROBE_BUILD_PROFILE/probe" /probe; fi
 RUN install -d -o 65532 -g 65532 -m 0755 /runtime-data
 
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:8d154854285799e1f29d173513103a977f92d5445dd67477cda6d81c63f6042d
 COPY --from=build /probe /usr/local/bin/probe
 COPY --from=ui /web/dist /usr/local/share/probe/ui
 COPY --from=build --chown=65532:65532 /runtime-data /var/lib/probe

@@ -1,6 +1,7 @@
 {
   "name": "probe-console",
-  "version": "0.0.1",
+  "version": "0.0.1-alpha",
+  "license": "Apache-2.0",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.25.0",
@@ -26,7 +27,7 @@
     "@types/swagger-ui": "5.32.1",
     "@vitejs/plugin-react": "5.1.1",
     "typescript": "5.9.3",
-    "vite": "7.3.1"
+    "vite": "7.3.8"
   },
   "scarfSettings": {
     "enabled": false

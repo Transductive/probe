@@ -1,3 +1,8 @@
+//! Backend-wide CPU, memory, and resource-domain sampling.
+//!
+//! Platform measurements preserve their scopes. The most utilized constraint
+//! gates admission, and available headroom is the minimum across applicable constraints.
+
 use std::{
     sync::Mutex,
     time::{Duration, Instant},
@@ -12,9 +17,12 @@ use super::allocator;
 
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Shared backend CPU and memory admission thresholds as utilization fractions.
 #[derive(Clone, Copy)]
 pub struct BackendResourceThresholds {
+    /// Maximum measured CPU utilization before shared saturation.
     pub cpu: f64,
+    /// Maximum measured memory pressure before shared saturation.
     pub memory: f64,
 }
 
@@ -29,6 +37,7 @@ impl Default for BackendResourceThresholds {
 
 pub struct CapacitySampler {
     thresholds: BackendResourceThresholds,
+    resource_domain: Option<String>,
     state: Mutex<Sample>,
 }
 
@@ -50,6 +59,7 @@ impl CapacitySampler {
     pub fn new(thresholds: BackendResourceThresholds) -> Self {
         let sampler = Self {
             thresholds,
+            resource_domain: resource_domain(),
             state: Mutex::new(Sample {
                 sampled_at: None,
                 platform: PlatformSampler::new(),
@@ -81,6 +91,7 @@ impl CapacitySampler {
     pub fn load(&self) -> BackendResourceLoad {
         let mut report = self.state.lock().unwrap().report.clone();
         report.process.rust_heap_live_bytes = allocator::live_bytes();
+        report.resource_domain = self.resource_domain.clone();
         report
     }
 
@@ -97,6 +108,27 @@ impl CapacitySampler {
         );
         state.sampled_at = Some(Instant::now());
     }
+}
+
+fn resource_domain() -> Option<String> {
+    if let Ok(domain) = std::env::var("PROBE_RESOURCE_DOMAIN")
+        && !domain.trim().is_empty()
+    {
+        return Some(domain.trim().to_owned());
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(boot_id) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        && !boot_id.trim().is_empty()
+    {
+        return Some(boot_id.trim().to_owned());
+    }
+    #[cfg(windows)]
+    if let Ok(name) = std::env::var("COMPUTERNAME")
+        && !name.trim().is_empty()
+    {
+        return Some(name.trim().to_owned());
+    }
+    None
 }
 
 fn summarize(

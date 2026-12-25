@@ -90,13 +90,24 @@ function hex(value: Uint8Array): string {
   );
 }
 
+function mapEntry(key: string, value: string, used: Set<string>): string {
+  // Encoded string, decimal and large-integer keys already carry their exact
+  // text in JSON quotes. Other types use their readable JSON representation.
+  const name = key.startsWith('"') ? JSON.parse(key) as string : key;
+  let unique = name;
+  let suffix = 2;
+  while (used.has(unique)) unique = `${name}_${suffix++}`;
+  used.add(unique);
+  return `${JSON.stringify(unique)}:${value}`;
+}
+
 // Preserve integral and decimal precision when encoding JSON; Arrow remains the
 // lossless typed representation. Arrow's nested vectors are traversed in order.
 function encodeValue(value: unknown, type?: DataType): string {
   if (value === null || value === undefined) return "null";
   if (type && DataType.isDictionary(type))
     return encodeValue(value, type.dictionary);
-  if (type && DataType.isDecimal(type)) return decimalValue(value, type.scale);
+  if (type && DataType.isDecimal(type)) return JSON.stringify(decimalValue(value, type.scale));
   if (type && (DataType.isTimestamp(type) || DataType.isDate(type))) {
     const date = new Date(Number(value));
     if (Number.isFinite(date.getTime()))
@@ -106,7 +117,11 @@ function encodeValue(value: unknown, type?: DataType): string {
           : date.toISOString(),
       );
   }
-  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "bigint") {
+    const limit = BigInt(Number.MAX_SAFE_INTEGER);
+    return value < -limit || value > limit ? JSON.stringify(value.toString()) : value.toString();
+  }
+  if (typeof value === "number" && !Number.isFinite(value)) return JSON.stringify(String(value));
   if (value instanceof Uint8Array) return JSON.stringify(hex(value));
   if (Vector.isVector(value)) {
     const vector = value as Vector;
@@ -114,11 +129,13 @@ function encodeValue(value: unknown, type?: DataType): string {
   }
   if (type && DataType.isStruct(type)) {
     const record = value as Record<string, unknown>;
-    return `{${type.children.map((field) => `${JSON.stringify(field.name)}:${encodeValue(record[field.name], field.type)}`).join(",")}}`;
+    const names = jsonColumnNames(type.children);
+    return `{${type.children.map((field, column) => `${JSON.stringify(names[column])}:${encodeValue(record[field.name], field.type)}`).join(",")}}`;
   }
   if (type && DataType.isMap(type)) {
-    const valueType = type.children[0].type.children[1].type;
-    return `{${Array.from(value as Iterable<[unknown, unknown]>, ([key, item]) => `${JSON.stringify(String(key))}:${encodeValue(item, valueType)}`).join(",")}}`;
+    const [keyField, valueField] = type.children[0].type.children;
+    const used = new Set<string>();
+    return `{${Array.from(value as Iterable<[unknown, unknown]>, ([key, item]) => mapEntry(encodeValue(key, keyField.type), encodeValue(item, valueField.type), used)).join(",")}}`;
   }
   if (Array.isArray(value))
     return `[${value.map((item) => encodeValue(item)).join(",")}]`;
@@ -134,6 +151,13 @@ function encodeValue(value: unknown, type?: DataType): string {
 function encodeVectorValue(vector: Vector | null, index: number): string {
   if (!vector || !vector.isValid(index)) return "null";
   const type = vector.type as DataType;
+  if (DataType.isDictionary(type)) {
+    let offset = index;
+    for (const data of vector.data) {
+      if (offset >= data.length) { offset -= data.length; continue; }
+      return encodeVectorValue(data.dictionary ?? null, Number(data.values[offset]));
+    }
+  }
   if (DataType.isTimestamp(type)) {
     // Read the original 64-bit timestamp so fractional seconds survive JSON export.
     let offset = index;
@@ -172,7 +196,23 @@ function encodeVectorValue(vector: Vector | null, index: number): string {
     }
   }
   if (DataType.isStruct(type)) {
-    return `{${type.children.map((field, column) => `${JSON.stringify(field.name)}:${encodeVectorValue(vector.getChildAt(column), index)}`).join(",")}}`;
+    const names = jsonColumnNames(type.children);
+    return `{${type.children.map((_, column) => `${JSON.stringify(names[column])}:${encodeVectorValue(vector.getChildAt(column), index)}`).join(",")}}`;
+  }
+  if (DataType.isMap(type)) {
+    let offset = index;
+    for (const data of vector.data) {
+      if (offset >= data.length) { offset -= data.length; continue; }
+      const entries = data.children[0];
+      const keys = new Vector([entries.children[0]]);
+      const values = new Vector([entries.children[1]]);
+      const used = new Set<string>();
+      const fields: string[] = [];
+      for (let entry = data.valueOffsets[offset]; entry < data.valueOffsets[offset + 1]; entry++) {
+        fields.push(mapEntry(encodeVectorValue(keys, entry), encodeVectorValue(values, entry), used));
+      }
+      return `{${fields.join(",")}}`;
+    }
   }
   return encodeValue(vector.get(index), type);
 }

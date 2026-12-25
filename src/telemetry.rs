@@ -1,6 +1,12 @@
+//! Executable OpenTelemetry initialization and flush on shutdown.
+//!
+//! Metrics, traces, and logs can export through configured OTLP endpoints.
+
 use anyhow::Result;
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
-use opentelemetry_sdk::{Resource, logs::SdkLoggerProvider, metrics::SdkMeterProvider};
+use opentelemetry_sdk::{
+    Resource, logs::SdkLoggerProvider, metrics::SdkMeterProvider, trace::SdkTracerProvider,
+};
 use tracing_subscriber::{filter::filter_fn, prelude::*};
 
 use crate::settings::env;
@@ -8,6 +14,7 @@ use crate::settings::env;
 pub struct Telemetry {
     logger: Option<SdkLoggerProvider>,
     metrics: Option<SdkMeterProvider>,
+    traces: Option<SdkTracerProvider>,
 }
 
 impl Telemetry {
@@ -25,17 +32,35 @@ impl Telemetry {
             .build();
         Ok(Self {
             logger: logging(resource.clone())?,
-            metrics: metrics(resource)?,
+            metrics: metrics(resource.clone())?,
+            traces: traces(resource)?,
         })
     }
 
     pub fn shutdown(self) -> Result<()> {
         let metrics_result = self.metrics.map(|provider| provider.shutdown());
         let logs_result = self.logger.map(|provider| provider.shutdown());
+        let traces_result = self.traces.map(|provider| provider.shutdown());
         metrics_result.transpose()?;
         logs_result.transpose()?;
+        traces_result.transpose()?;
         Ok(())
     }
+}
+
+fn traces(resource: Resource) -> Result<Option<SdkTracerProvider>> {
+    if !otlp_enabled("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") {
+        return Ok(None);
+    }
+    let exporter = opentelemetry_otlp::SpanExporter::builder()
+        .with_tonic()
+        .build()?;
+    let provider = SdkTracerProvider::builder()
+        .with_resource(resource)
+        .with_batch_exporter(exporter)
+        .build();
+    opentelemetry::global::set_tracer_provider(provider.clone());
+    Ok(Some(provider))
 }
 
 fn otlp_enabled(signal_endpoint: &str) -> bool {

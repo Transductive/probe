@@ -5,6 +5,20 @@ use datafusion::prelude::SessionConfig;
 use serde::Deserialize;
 use serde_json::Value;
 
+/// Pass-through native DataFusion session options for the engine pool.
+///
+/// The JSON file accepts a `defaults` object and an `engines` object keyed by
+/// zero-based engine index. Overrides are applied after defaults and validated
+/// by DataFusion when the pool is initialized.
+///
+/// # Example Configuration
+///
+/// ```json
+/// {
+///   "defaults": { "datafusion.execution.batch_size": 8192 },
+///   "engines": { "1": { "datafusion.execution.target_partitions": 2 } }
+/// }
+/// ```
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DataFusionConfig {
@@ -13,6 +27,8 @@ pub struct DataFusionConfig {
 }
 
 impl DataFusionConfig {
+    /// Load session options from an explicit file or the optional default
+    /// `config/engines.json` file. An absent default uses native settings.
     pub fn load(path: Option<PathBuf>) -> Result<Self> {
         let optional = path.is_none();
         let path = path.unwrap_or_else(|| "config/engines.json".into());
