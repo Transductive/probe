@@ -15,19 +15,19 @@ importers:
     dependencies:
       '@graphiql/toolkit':
         specifier: 1.2.0
-        version: 1.2.0(@types/node@25.9.13)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)
+        version: 1.2.0(@types/node@25.9.13)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)
       apache-arrow:
         specifier: 21.2.0
         version: 21.2.0
       graphiql:
         specifier: 6.1.2
-        version: 6.1.2(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))
+        version: 6.1.2(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))
       graphql:
         specifier: 16.12.0
         version: 16.12.0
       graphql-ws:
-        specifier: 6.0.7
-        version: 6.0.7(graphql@16.12.0)
+        specifier: 6.5.0
+        version: 6.5.0(graphql@16.12.0)
       lucide-react:
         specifier: 0.468.0
         version: 0.468.0(react@18.3.1)
@@ -1399,13 +1399,13 @@ packages:
     peerDependencies:
       graphql: ^16.11.0 || ^17.0.0
 
-  graphql-ws@6.0.7:
-    resolution: {integrity: sha512-yoLRW+KRlDmnnROdAu7sX77VNLC0bsFoZyGQJLy1cF+X/SkLg/fWkRGrEEYQK8o2cafJ2wmEaMqMEZB3U3DYDg==}
+  graphql-ws@6.5.0:
+    resolution: {integrity: sha512-VfRzD/1Nq2cw36V/N/ZTDh8htDCiz68fNTqCCEFeC98yox2BoCUePL4LjtXHSh/MwHeKyg9enm5N7V4zfZ4FQg==}
     engines: {node: '>=20'}
     peerDependencies:
       '@fastify/websocket': ^10 || ^11
-      crossws: ~0.3
-      graphql: ^15.10.1 || ^16
+      crossws: ~0.3 || ~0.4
+      graphql: ^15.10.1 || ^16 || ^17
       ws: ^8
     peerDependenciesMeta:
       '@fastify/websocket':
@@ -2295,10 +2295,10 @@ snapshots:
 
   '@floating-ui/utils@0.2.13': {}
 
-  '@graphiql/plugin-collections@1.0.3(@graphiql/react@1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1)))(@types/node@25.9.13)(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))':
+  '@graphiql/plugin-collections@1.0.3(@graphiql/react@1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1)))(@types/node@25.9.13)(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))':
     dependencies:
-      '@graphiql/react': 1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))
-      '@graphiql/toolkit': 1.2.0(@types/node@25.9.13)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)
+      '@graphiql/react': 1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))
+      '@graphiql/toolkit': 1.2.0(@types/node@25.9.13)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)
       graphql: 16.12.0
       react: 18.3.1
       react-dom: 18.3.1(react@18.3.1)
@@ -2311,9 +2311,9 @@ snapshots:
       - immer
       - use-sync-external-store
 
-  '@graphiql/plugin-doc-explorer@1.0.3(@graphiql/react@1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1)))(@types/react@18.3.27)(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))':
+  '@graphiql/plugin-doc-explorer@1.0.3(@graphiql/react@1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1)))(@types/react@18.3.27)(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))':
     dependencies:
-      '@graphiql/react': 1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))
+      '@graphiql/react': 1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))
       '@headlessui/react': 2.2.10(@types/react@18.3.27)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
       graphql: 16.12.0
       react: 18.3.1
@@ -2325,10 +2325,10 @@ snapshots:
       - immer
       - use-sync-external-store
 
-  '@graphiql/plugin-history@1.0.3(@graphiql/react@1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1)))(@types/node@25.9.13)(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))':
+  '@graphiql/plugin-history@1.0.3(@graphiql/react@1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1)))(@types/node@25.9.13)(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))':
     dependencies:
-      '@graphiql/react': 1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))
-      '@graphiql/toolkit': 1.2.0(@types/node@25.9.13)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)
+      '@graphiql/react': 1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))
+      '@graphiql/toolkit': 1.2.0(@types/node@25.9.13)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)
       clsx: 2.1.1
       react: 18.3.1
       react-compiler-runtime: 1.0.0(react@18.3.1)
@@ -2342,10 +2342,10 @@ snapshots:
       - immer
       - use-sync-external-store
 
-  '@graphiql/plugin-query-builder@1.0.3(@graphiql/react@1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1)))(@types/node@25.9.13)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)':
+  '@graphiql/plugin-query-builder@1.0.3(@graphiql/react@1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1)))(@types/node@25.9.13)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)':
     dependencies:
-      '@graphiql/react': 1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))
-      '@graphiql/toolkit': 1.2.0(@types/node@25.9.13)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)
+      '@graphiql/react': 1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))
+      '@graphiql/toolkit': 1.2.0(@types/node@25.9.13)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)
       graphql: 16.12.0
       react: 18.3.1
       react-compiler-runtime: 1.0.0(react@18.3.1)
@@ -2354,9 +2354,9 @@ snapshots:
       - '@types/node'
       - graphql-ws
 
-  '@graphiql/react@1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))':
+  '@graphiql/react@1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))':
     dependencies:
-      '@graphiql/toolkit': 1.2.0(@types/node@25.9.13)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)
+      '@graphiql/toolkit': 1.2.0(@types/node@25.9.13)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)
       '@radix-ui/react-dialog': 1.3.6(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
       '@radix-ui/react-dropdown-menu': 2.3.1(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
       '@radix-ui/react-tooltip': 1.5.1(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
@@ -2385,13 +2385,13 @@ snapshots:
       - remix
       - use-sync-external-store
 
-  '@graphiql/toolkit@1.2.0(@types/node@25.9.13)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)':
+  '@graphiql/toolkit@1.2.0(@types/node@25.9.13)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)':
     dependencies:
       '@n1ru4l/push-pull-async-iterable-iterator': 3.2.0
       graphql: 16.12.0
       meros: 1.3.2(@types/node@25.9.13)
     optionalDependencies:
-      graphql-ws: 6.0.7(graphql@16.12.0)
+      graphql-ws: 6.5.0(graphql@16.12.0)
     transitivePeerDependencies:
       - '@types/node'
 
@@ -3707,13 +3707,13 @@ snapshots:
 
   gopd@1.2.0: {}
 
-  graphiql@6.1.2(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1)):
+  graphiql@6.1.2(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1)):
     dependencies:
-      '@graphiql/plugin-collections': 1.0.3(@graphiql/react@1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1)))(@types/node@25.9.13)(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))
-      '@graphiql/plugin-doc-explorer': 1.0.3(@graphiql/react@1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1)))(@types/react@18.3.27)(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))
-      '@graphiql/plugin-history': 1.0.3(@graphiql/react@1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1)))(@types/node@25.9.13)(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))
-      '@graphiql/plugin-query-builder': 1.0.3(@graphiql/react@1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1)))(@types/node@25.9.13)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
-      '@graphiql/react': 1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.0.7(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))
+      '@graphiql/plugin-collections': 1.0.3(@graphiql/react@1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1)))(@types/node@25.9.13)(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))
+      '@graphiql/plugin-doc-explorer': 1.0.3(@graphiql/react@1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1)))(@types/react@18.3.27)(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))
+      '@graphiql/plugin-history': 1.0.3(@graphiql/react@1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1)))(@types/node@25.9.13)(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))
+      '@graphiql/plugin-query-builder': 1.0.3(@graphiql/react@1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1)))(@types/node@25.9.13)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
+      '@graphiql/react': 1.3.0(@types/node@25.9.13)(@types/react-dom@18.3.7(@types/react@18.3.27))(@types/react@18.3.27)(graphql-ws@6.5.0(graphql@16.12.0))(graphql@16.12.0)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)(use-sync-external-store@1.7.0(react@18.3.1))
       clsx: 2.1.1
       graphql: 16.12.0
       react: 18.3.1
@@ -3734,7 +3734,7 @@ snapshots:
       graphql: 16.12.0
       vscode-languageserver-types: 3.18.6
 
-  graphql-ws@6.0.7(graphql@16.12.0):
+  graphql-ws@6.5.0(graphql@16.12.0):
     dependencies:
       graphql: 16.12.0
 

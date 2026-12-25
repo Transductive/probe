@@ -14,9 +14,9 @@
     "apache-arrow": "21.2.0",
     "graphiql": "6.1.2",
     "graphql": "16.12.0",
-    "graphql-ws": "6.0.7",
+    "graphql-ws": "6.5.0",
     "lucide-react": "0.468.0",
-    "monaco-editor": "0.57.0",
+    "monaco-editor": "0.58.0",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "swagger-ui": "5.36.0"
