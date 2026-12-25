@@ -3,7 +3,7 @@
 **Query Apache Iceberg with Apache DataFusion.** A Transductive product.
 
 [![Probe CI](https://github.com/Transductive/probe/actions/workflows/ci.yaml/badge.svg)](https://github.com/Transductive/probe/actions/workflows/ci.yaml)
-[v0.0.1-alpha](https://github.com/Transductive/probe/releases/tag/v0.0.1-alpha) · [Apache-2.0](LICENSE) · [Run Locally](#run-locally) · [Report an Issue](https://github.com/Transductive/probe/issues/new/choose)
+[v0.0.1-alpha](https://github.com/Transductive/probe/releases/tag/v0.0.1-alpha) · [Apache-2.0](LICENSE) · [Run Locally](#run-locally) · [Report an Issue](https://github.com/Transductive/probe/issues/new/choose) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 Probe is a read-only Iceberg query service with an embedded Apache DataFusion engine pool. Submit SQL over HTTP/2, GraphQL, or Arrow Flight, receive native Arrow or JSON results, and observe the query from ingress through admission, execution, and delivery.
 

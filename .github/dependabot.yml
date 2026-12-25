@@ -4,19 +4,41 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      cargo-minor-and-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: npm
     directory: /web
     schedule:
       interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      frontend-minor-and-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    open-pull-requests-limit: 1
+    groups:
+      github-actions:
+        patterns: ["*"]
   - package-ecosystem: docker
     directory: /infrastructure
     schedule:
       interval: weekly
+    open-pull-requests-limit: 1
+    groups:
+      runtime-images:
+        patterns: ["*"]
   - package-ecosystem: docker
     directory: /infrastructure/smoke
     schedule:
       interval: weekly
+    open-pull-requests-limit: 1
+    groups:
+      fixture-images:
+        patterns: ["*"]

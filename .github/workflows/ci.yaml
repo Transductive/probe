@@ -2,8 +2,15 @@ name: Probe CI
 
 on:
   push:
+    branches: [main]
+    tags: ['v*']
   pull_request:
+    branches: [main]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -15,6 +22,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Check Release Version
         run: |
           python3 - <<'PY'
@@ -46,9 +55,12 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+      - name: Install Cargo Audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
       - name: Audit Rust Dependencies
-        run: mise exec github:rustsec/rustsec@cargo-audit-v0.23.0 -- cargo audit
+        run: cargo audit
       - name: Audit Frontend Dependencies
         working-directory: web
         run: |
@@ -69,6 +81,8 @@ jobs:
       PROBE_SMOKE_TEMPO_URL: http://tempo:3200
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
       - name: Build Release Executable and React Console
         run: docker build --progress plain --build-arg PROBE_BUILD_JOBS=2 -f infrastructure/Dockerfile -t "$PROBE_SMOKE_IMAGE" .
