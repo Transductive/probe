@@ -6,25 +6,43 @@ updates:
       interval: weekly
     open-pull-requests-limit: 3
     groups:
-      cargo-minor-and-patch:
+      cargo-patch:
         patterns: ["*"]
-        update-types: ["minor", "patch"]
+        update-types: ["patch"]
+      cargo-minor:
+        patterns: ["*"]
+        update-types: ["minor"]
+      cargo-security:
+        applies-to: security-updates
+        patterns: ["*"]
   - package-ecosystem: npm
     directory: /web
     schedule:
       interval: weekly
     open-pull-requests-limit: 3
     groups:
-      frontend-minor-and-patch:
+      frontend-patch:
         patterns: ["*"]
-        update-types: ["minor", "patch"]
+        update-types: ["patch"]
+      frontend-minor:
+        patterns: ["*"]
+        update-types: ["minor"]
+      frontend-security:
+        applies-to: security-updates
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 1
     groups:
+      github-actions-patch:
+        patterns: ["*"]
+        update-types: ["patch"]
       github-actions:
+        patterns: ["*"]
+      github-actions-security:
+        applies-to: security-updates
         patterns: ["*"]
   - package-ecosystem: docker
     directory: /infrastructure
@@ -32,7 +50,13 @@ updates:
       interval: weekly
     open-pull-requests-limit: 1
     groups:
+      runtime-images-patch:
+        patterns: ["*"]
+        update-types: ["patch"]
       runtime-images:
+        patterns: ["*"]
+      runtime-images-security:
+        applies-to: security-updates
         patterns: ["*"]
   - package-ecosystem: docker
     directory: /infrastructure/smoke
@@ -40,5 +64,11 @@ updates:
       interval: weekly
     open-pull-requests-limit: 1
     groups:
+      fixture-images-patch:
+        patterns: ["*"]
+        update-types: ["patch"]
       fixture-images:
+        patterns: ["*"]
+      fixture-images-security:
+        applies-to: security-updates
         patterns: ["*"]

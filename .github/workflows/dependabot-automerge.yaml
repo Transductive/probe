@@ -1,0 +1,67 @@
+name: Dependabot Auto-Merge
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
+
+permissions: {}
+
+concurrency:
+  group: dependabot-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  auto-merge:
+    name: Evaluate Dependabot Update
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      # This workflow runs from the protected base branch and never checks out
+      # or executes code from the pull request.
+      - name: Fetch Verified Dependabot Metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+      - name: Apply Auto-Merge Policy
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          METADATA_OUTCOME: ${{ steps.metadata.outcome }}
+          DEPENDENCIES: ${{ steps.metadata.outputs.updated-dependencies-json }}
+        run: |
+          pr=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,headRefOid,autoMergeRequest)
+          if ! jq -e --arg head "$HEAD_SHA" '.state == "OPEN" and .headRefOid == $head' <<< "$pr" > /dev/null; then
+            echo 'Pull request has changed or closed.'
+            exit 0
+          fi
+
+          # fetch-metadata verifies the first commit. Require that it is also
+          # the only commit and matches this event's head before using its metadata.
+          commits=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/commits?per_page=2")
+          if [[ "$METADATA_OUTCOME" == success ]] &&
+            jq -e --arg head "$HEAD_SHA" 'length == 1 and .[0].sha == $head and .[0].author.login == "dependabot[bot]" and .[0].commit.verification.verified == true' <<< "$commits" > /dev/null &&
+            jq -e '
+              length > 0 and (
+                all(.[]; .updateType == "version-update:semver-patch") or
+                all(.[]; .dependencyGroup as $group |
+                  ["cargo-security", "frontend-security", "github-actions-security", "runtime-images-security", "fixture-images-security"] | index($group) != null)
+              )
+            ' <<< "$DEPENDENCIES" > /dev/null; then
+            # The named security groups in dependabot.yml apply exclusively to
+            # security updates. GitHub enforces every required CI check on main.
+            if jq -e '.autoMergeRequest == null' <<< "$pr" > /dev/null; then
+              gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD_SHA"
+            fi
+          elif jq -e '.autoMergeRequest.enabledBy.login == "github-actions[bot]"' <<< "$pr" > /dev/null; then
+            # Revoke our own auto-merge if a later revision is ineligible.
+            gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --disable-auto
+          else
+            echo 'Update requires maintainer review.'
+          fi
