@@ -5,7 +5,7 @@ RUN pip install --no-cache-dir pyarrow==22.0.0 websocket-client==1.9.0
 COPY smoke.py .
 ENTRYPOINT ["python", "-u", "smoke.py"]
 
-FROM maven:3.9-eclipse-temurin-17@sha256:1a352420f7aba21f5ad08df31bab55f74c013fb491f1ae8ab1dd7ff9ed698584 AS seed
+FROM maven:3.10.2-eclipse-temurin-27@sha256:f290c21ed5f807f94c4d9cb4bfd7d73fa2be3b3905ee508130352935eea0e23f AS seed
 WORKDIR /fixture
 COPY pom.xml .
 COPY Seed.java src/main/java/
