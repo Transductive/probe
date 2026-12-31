@@ -496,6 +496,12 @@ The [CI workflow](.github/workflows/ci.yaml) runs these configurations, checks f
 docker build --target test -f infrastructure/Dockerfile .
 ```
 
+Only pushes to `main` populate the shared release build cache and the pinned
+`cargo-audit` binary cache. CI builds Rust dependencies in a separate layer
+so edits to `src/` can reuse them. Changing the Rust image, `Cargo.toml` or
+`Cargo.lock` rebuilds that layer. Local builds keep their Docker cache mounts.
+Every CI run still audits dependencies, scans the image and runs the tests.
+
 ### RabbitMQ Admission Regression
 
 Build the release image and run the isolated RabbitMQ regression with Node.js 24. It verifies cancelled tickets behind a blocked head, bounded queue overflow, FIFO admission, preservation of cursor ownership on HEAD, and broker disconnect/reconnect behavior. The fixture removes its own containers and network when it finishes.
