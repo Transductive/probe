@@ -3,7 +3,7 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="description" content="Query Apache Iceberg with read-only SQL. Probe runs Apache DataFusion and serves results over HTTP, GraphQL, and Arrow Flight.">
+    <meta name="description" content="Query Apache Iceberg with read-only SQL. Follow each query to its DataFusion engine and see when that engine reaches a resource limit.">
     <title>Probe · Transductive</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='12' fill='%23496643'/%3E%3C/svg%3E">
     <link rel="stylesheet" href="site.css">
@@ -19,43 +19,36 @@
 <main>
     <header>
         <h1>Probe<span>.</span></h1>
-        <p>Query Apache Iceberg with read-only SQL. Probe runs Apache DataFusion and serves results over HTTP, GraphQL, and Arrow Flight.</p>
+        <p>Query Apache Iceberg with read-only SQL. Follow each query to its DataFusion engine and see when that engine reaches a resource limit.</p>
         <div class="links">
             <a href="#start">Get started <span aria-hidden="true">→</span></a>
-            <a href="https://github.com/Transductive/probe/#http-api">API reference <span aria-hidden="true">↗</span></a>
+            <a href="https://github.com/Transductive/probe/#admin-console-and-api-reference">Query Console guide <span aria-hidden="true">↗</span></a>
         </div>
     </header>
 
     <section id="example" aria-labelledby="try" hidden>
         <div class="heading">
             <h2 id="try">Trace a query</h2>
-            <span>local.public · 12 rows</span>
+            <span>Query Flow · sample snapshot</span>
         </div>
-        <p>Choose a query to see how it transforms twelve numbers in this browser example.</p>
-        <div class="choices" role="group" aria-label="Example query">
-            <button type="button" data-query="even" aria-pressed="true">Even rows</button>
-            <button type="button" data-query="square" aria-pressed="false">Square</button>
-            <button type="button" data-query="sum" aria-pressed="false">Sum</button>
-        </div>
-        <div class="query" aria-hidden="true">
-            <div id="source"></div>
-            <svg viewBox="0 0 100 50" preserveAspectRatio="none"></svg>
-            <div id="result"></div>
-        </div>
-        <div class="answer" role="status">
-            <code id="sql"></code>
-            <span id="count"></span>
-            <span id="values"></span>
+        <p>Pick a query to find its DataFusion engine. Each meter shows the engine’s total usage against its limit.</p>
+        <div id="queries" role="group" aria-label="Sample queries"></div>
+        <svg class="routes" viewBox="0 0 100 46" preserveAspectRatio="none" aria-hidden="true"></svg>
+        <div id="engines" aria-hidden="true"></div>
+        <div class="reading" role="status" aria-atomic="true">
+            <div class="match">
+                <strong id="assignment"></strong>
+                <span id="state"></span>
+            </div>
+            <div id="meters"></div>
+            <p id="reason"></p>
         </div>
         <details>
-            <summary>Run this query on your local Probe server</summary>
-            <div class="snippet">
-                <header>
-                    <span>HTTP request</span>
-                    <button type="button" aria-label="Copy HTTP request" aria-live="polite" hidden>Copy</button>
-                </header>
-                <pre><code id="request"></code></pre>
-            </div>
+            <summary>How to check saturation in Probe</summary>
+            <p>Open a query tile in Query Flow. Find <strong>Engine UUID</strong> in the Query Inspector and match it to the engine card. A queued query can still be unassigned.</p>
+            <p>For an API lookup, read <code>query.engine_uuid</code> from <code>GET /v1/admin/queries/{id}</code>, then call <code>GET /v1/engines/{uuid}</code> on the same backend. Check <code>saturation_reasons</code> for the limits reached and <code>accepting_queries</code> for current admission eligibility.</p>
+            <p>Each meter compares usage with its limit. The highest ratio is the saturation score. At 1.00× or higher the engine is saturated.</p>
+            <p>The engine endpoint reports its current load. It cannot reconstruct the load at the time of an earlier query. <a href="https://github.com/Transductive/probe/#trace-a-query-to-its-engine">Read the guide ↗</a></p>
         </details>
     </section>
 
@@ -74,7 +67,7 @@
 <b>cd</b> probe
 <b>docker compose</b> -f infrastructure/compose.yaml up -d --build</code></pre>
         </div>
-        <p>Open the <a href="http://localhost:8080/">Query Console</a> and run the sample SQL in <code>local.public</code>.</p>
+        <p>Open the <a href="http://localhost:8080/">Query Console</a>, run the sample SQL, and select the query in Query Flow or history.</p>
     </section>
 
     <section id="guides" aria-labelledby="references">
@@ -83,10 +76,11 @@
             <a href="https://github.com/Transductive/probe/blob/main/CONTRIBUTING.md">Contributing ↗</a>
         </div>
         <div class="guides">
+            <a href="https://github.com/Transductive/probe/#trace-a-query-to-its-engine"><span>Engine saturation ↗</span> Match a query to its engine and check resource limits.</a>
+            <a href="https://github.com/Transductive/probe/#http-api"><span>HTTP API ↗</span> Submit SQL and follow the engine UUID in the response.</a>
             <a href="https://github.com/Transductive/probe/#aws-glue-and-s3"><span>Iceberg catalogs ↗</span> Connect an AWS Glue catalog and an S3 warehouse.</a>
             <a href="https://github.com/Transductive/probe/#arrow-flight"><span>Arrow Flight ↗</span> Read native Arrow batches with a Flight client.</a>
             <a href="https://github.com/Transductive/probe/#graphql"><span>GraphQL ↗</span> Submit SQL and subscribe to result batches.</a>
-            <a href="https://github.com/Transductive/probe/#admin-console-and-api-reference"><span>Query Console ↗</span> Inspect the queue, execution plans, and engine load.</a>
         </div>
     </section>
 </main>

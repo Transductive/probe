@@ -476,6 +476,16 @@ docker run --rm -v "$PWD/web/public/docs/flight:/protos:ro" -v "$PWD/web/public/
 
 To run Probe on the host with the local observability services, use both Compose files and specify `collector prometheus loki tempo grafana` after `up -d`. Set `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317`, `PROBE_GRAFANA_ENABLED=true`, and `PROBE_GRAFANA_URL` when launching Probe. Grafana provisions the datasources automatically.
 
+### Trace a query to its engine
+
+1. Select a query tile in Query Flow or a row in query history. The Query Inspector shows the assigned **Engine** and **Engine UUID**. A queued query can still be unassigned.
+2. Match the UUID to the DataFusion engine in the same backend. The console displays engine ID `1` as **Engine 02**. The UUID identifies that engine instance until restart.
+3. Compare active queries with the concurrency limit, CPU and reserved memory with their thresholds, and spill bytes with the engine's spill limit. The [engine](src/local/engine.rs) takes the highest of these ratios as its saturation score. For example, 92% CPU against an 85% threshold gives 1.08× CPU pressure. Any ratio at or above 1 makes the engine saturated.
+
+For an API lookup, read `query.engine_uuid` from `GET /v1/admin/queries/{id}` or use the `X-Probe-Engine-UUID` header from a successful SQL response. Send `GET /v1/engines/{uuid}` to the same backend. Check `saturation`, `saturated`, and `saturation_reasons` for engine pressure. Check `accepting_queries` separately for admission eligibility. Shared backend limits, CPU sampling, and draining can also prevent admission.
+
+This snapshot covers the entire engine at the time of the lookup. Use the query's timing and telemetry from the same interval to investigate pressure during an earlier execution. [Explore a sample query trace](https://transductive.github.io/probe/#example).
+
 ## Tests
 
 ### Engine Pool Benchmark
