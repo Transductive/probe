@@ -9,8 +9,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: read
@@ -28,13 +28,18 @@ jobs:
         run: |
           python3 - <<'PY'
           import json
+          import os
           import tomllib
           with open('Cargo.toml', 'rb') as file:
               version = tomllib.load(file)['package']['version']
           with open('web/package.json') as file:
-              assert json.load(file)['version'] == version, 'Console version differs from Cargo'
+              if json.load(file)['version'] != version:
+                  raise SystemExit('Console version differs from Cargo')
           with open('web/public/docs/openapi.json') as file:
-              assert json.load(file)['info']['version'] == version, 'OpenAPI version differs from Cargo'
+              if json.load(file)['info']['version'] != version:
+                  raise SystemExit('OpenAPI version differs from Cargo')
+          if os.environ['GITHUB_REF_TYPE'] == 'tag' and os.environ['GITHUB_REF_NAME'] != f'v{version}':
+              raise SystemExit(f'Expected release tag v{version}')
           PY
       - name: Format and Test Rust Configurations
         run: docker build --progress plain --target test -f infrastructure/Dockerfile .
@@ -51,14 +56,23 @@ jobs:
     name: Dependencies, Secrets and Workflow Checks
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      CARGO_AUDIT_VERSION: '0.23.0'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
           persist-credentials: false
       - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+      - name: Restore Cargo Audit
+        id: audit
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: probe-cargo-audit-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_AUDIT_VERSION }}-${{ hashFiles('mise.toml') }}
       - name: Install Cargo Audit
-        run: cargo install cargo-audit --version 0.23.0 --locked
+        if: steps.audit.outputs.cache-hit != 'true'
+        run: cargo install cargo-audit --root "$HOME/.cargo" --version "=$CARGO_AUDIT_VERSION" --locked
       - name: Audit Rust Dependencies
         run: cargo audit
       - name: Audit Frontend Dependencies
@@ -70,6 +84,12 @@ jobs:
         run: mise exec aqua:gitleaks/gitleaks@8.30.1 -- gitleaks git --redact --no-banner .
       - name: Validate Workflows
         run: mise exec aqua:rhysd/actionlint@1.7.12 -- actionlint
+      - name: Save Cargo Audit
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.audit.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: ${{ steps.audit.outputs.cache-primary-key }}
 
   integration:
     name: Release Build and Integration Tests
@@ -84,8 +104,28 @@ jobs:
         with:
           persist-credentials: false
       - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+      - name: Set Up Release Builder
+        id: buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          use: false
+          cache-binary: false
+          driver-opts: image=moby/buildkit:v0.34.0@sha256:b059f8d7226d0b326bc871af489a5dddf65e36af4d20d14251b072974d9ee87c
       - name: Build Release Executable and React Console
-        run: docker build --progress plain --build-arg PROBE_BUILD_JOBS=2 -f infrastructure/Dockerfile -t "$PROBE_SMOKE_IMAGE" .
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: 'false'
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          context: .
+          file: infrastructure/Dockerfile
+          build-args: |
+            PROBE_BUILD_SOURCE=ci-release-source
+            PROBE_BUILD_JOBS=2
+          load: true
+          tags: ${{ env.PROBE_SMOKE_IMAGE }}
+          cache-from: type=gha,scope=probe-release-amd64
+          cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'type=gha,scope=probe-release-amd64,mode=max,ignore-error=true' || '' }}
       - name: Scan Release Image
         run: mise exec aqua:aquasecurity/trivy@0.77.0 -- trivy image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 "$PROBE_SMOKE_IMAGE"
       - name: Generate Release SBOM
@@ -124,3 +164,46 @@ jobs:
       - name: Stop Disposable Iceberg Fixture
         if: always()
         run: docker compose -f infrastructure/smoke/compose.yaml --profile tracing --profile glue down --volumes
+
+  release:
+    name: Publish GitHub Release
+    needs: [rust-tests, security, integration]
+    if: >-
+      github.repository == 'Transductive/probe' &&
+      github.event_name == 'push' && github.event.created &&
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      # No checkout or artifact execution in the only job with write access.
+      - name: Publish the tested tag from main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          main=$(gh api "$repo/git/ref/heads/main" --jq .object.sha)
+          base=$(gh api "$repo/compare/$GITHUB_SHA...$main?per_page=1" --jq .merge_base_commit.sha)
+          if [[ "$base" != "$GITHUB_SHA" ]]; then
+            echo "::error::The tested commit is not on main"
+            exit 1
+          fi
+
+          releases=$(gh api --paginate "$repo/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$releases"; then
+            echo "A release or draft already exists for $GITHUB_REF_NAME. Leaving it unchanged."
+            exit 0
+          fi
+
+          tag_commit=$(gh api "$repo/commits/$GITHUB_REF" --jq .sha)
+          if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+            echo "::error::The tag moved after CI started"
+            exit 1
+          fi
+          flags=(--verify-tag --generate-notes --title "Probe $GITHUB_REF_NAME" --target "$GITHUB_SHA")
+          if [[ ${GITHUB_REF_NAME%%+*} == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${flags[@]}"

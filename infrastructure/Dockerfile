@@ -1,4 +1,6 @@
 # syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+ARG PROBE_BUILD_SOURCE=rust-source
+
 FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS ui-source
 WORKDIR /web
 ENV CI=true SCARF_ANALYTICS=false NODE_OPTIONS=--max-old-space-size=4096
@@ -13,7 +15,9 @@ RUN pnpm exec tsc --noEmit && node --test test/*.test.mjs
 FROM ui-source AS ui
 RUN pnpm build
 
-FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS rust-source
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS rust-toolchain
+
+FROM rust-toolchain AS rust-source
 WORKDIR /work
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
@@ -41,7 +45,19 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM scratch AS docs
 COPY --from=rust-docs /docs/ /
 
-FROM rust-source AS build
+# Remote BuildKit caches export layers but omit the local cache mounts below.
+# Keep CI dependencies in a layer keyed by the toolchain and Cargo manifests.
+FROM rust-toolchain AS ci-release-source
+WORKDIR /ci
+ENV CARGO_HOME=/ci/cargo
+ARG PROBE_BUILD_JOBS=2
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src && touch src/lib.rs && \
+    cargo build --locked --release --lib -j "$PROBE_BUILD_JOBS" && \
+    cargo clean --locked --release -p probe && rm src/lib.rs
+COPY src ./src
+
+FROM ${PROBE_BUILD_SOURCE} AS build
 ARG PROBE_BUILD_PROFILE=release
 ARG PROBE_BUILD_JOBS=4
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
