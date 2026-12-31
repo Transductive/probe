@@ -9,10 +9,14 @@ COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN --mount=type=cache,target=/pnpm/store pnpm install --frozen-lockfile --store-dir=/pnpm/store
 COPY web/ ./
 
-FROM ui-source AS ui-check
-RUN pnpm exec tsc --noEmit && node --test test/*.test.mjs
+FROM ui-source AS ui-tests
+RUN node --test test/*.test.mjs
 
-FROM ui-source AS ui
+FROM ui-tests AS ui-check
+RUN pnpm exec tsc --noEmit
+
+# The package build already type-checks before bundling with Vite.
+FROM ui-tests AS ui
 RUN pnpm build
 
 FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS rust-toolchain
@@ -22,16 +26,18 @@ WORKDIR /work
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
-FROM rust-source AS test
+FROM rust-source AS formatted
 RUN rustup component add rustfmt && cargo fmt --all --check
+
+FROM formatted AS test
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/work/target \
     cargo test --locked -j 2 && \
     cargo test --locked --no-default-features --lib -j 2 && \
     cargo test --locked --no-default-features --features monitor --lib -j 2
 
-FROM rust-source AS lint
-RUN rustup component add rustfmt clippy && cargo fmt --all --check
+FROM formatted AS lint
+RUN rustup component add clippy
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/work/target \
     cargo clippy --locked --all-targets --all-features -j 2 -- -D warnings
