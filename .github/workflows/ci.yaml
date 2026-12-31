@@ -9,8 +9,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: read
@@ -28,13 +28,18 @@ jobs:
         run: |
           python3 - <<'PY'
           import json
+          import os
           import tomllib
           with open('Cargo.toml', 'rb') as file:
               version = tomllib.load(file)['package']['version']
           with open('web/package.json') as file:
-              assert json.load(file)['version'] == version, 'Console version differs from Cargo'
+              if json.load(file)['version'] != version:
+                  raise SystemExit('Console version differs from Cargo')
           with open('web/public/docs/openapi.json') as file:
-              assert json.load(file)['info']['version'] == version, 'OpenAPI version differs from Cargo'
+              if json.load(file)['info']['version'] != version:
+                  raise SystemExit('OpenAPI version differs from Cargo')
+          if os.environ['GITHUB_REF_TYPE'] == 'tag' and os.environ['GITHUB_REF_NAME'] != f'v{version}':
+              raise SystemExit(f'Expected release tag v{version}')
           PY
       - name: Format and Test Rust Configurations
         run: docker build --progress plain --target test -f infrastructure/Dockerfile .
@@ -159,3 +164,46 @@ jobs:
       - name: Stop Disposable Iceberg Fixture
         if: always()
         run: docker compose -f infrastructure/smoke/compose.yaml --profile tracing --profile glue down --volumes
+
+  release:
+    name: Publish GitHub Release
+    needs: [rust-tests, security, integration]
+    if: >-
+      github.repository == 'Transductive/probe' &&
+      github.event_name == 'push' && github.event.created &&
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      # No checkout or artifact execution in the only job with write access.
+      - name: Publish the tested tag from main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          main=$(gh api "$repo/git/ref/heads/main" --jq .object.sha)
+          base=$(gh api "$repo/compare/$GITHUB_SHA...$main?per_page=1" --jq .merge_base_commit.sha)
+          if [[ "$base" != "$GITHUB_SHA" ]]; then
+            echo "::error::The tested commit is not on main"
+            exit 1
+          fi
+
+          releases=$(gh api --paginate "$repo/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$releases"; then
+            echo "A release or draft already exists for $GITHUB_REF_NAME. Leaving it unchanged."
+            exit 0
+          fi
+
+          tag_commit=$(gh api "$repo/commits/$GITHUB_REF" --jq .sha)
+          if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+            echo "::error::The tag moved after CI started"
+            exit 1
+          fi
+          flags=(--verify-tag --generate-notes --title "Probe $GITHUB_REF_NAME" --target "$GITHUB_SHA")
+          if [[ ${GITHUB_REF_NAME%%+*} == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${flags[@]}"

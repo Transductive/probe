@@ -16,3 +16,11 @@ Use the [local development guide](README.md#run-locally) to start Probe. File re
 AI-assisted contributions are welcome. Contributors remain responsible for understanding their changes, testing them, and communicating relevant limitations. Keep real credentials, workplace SQL, and customer data out of public issues, tests, and pull requests.
 
 Contributions are licensed under [Apache-2.0](LICENSE).
+
+## Releasing Probe
+
+1. Merge a PR that sets the same version in `Cargo.toml`, `web/package.json` and `web/public/docs/openapi.json`. Update the lockfile and README examples as needed.
+2. Push one new tag named `v<version>` at the intended commit on `main`. For example, version `0.1.0-rc.1` uses `v0.1.0-rc.1`. Leave publication to [Probe CI](.github/workflows/ci.yaml). Creating a release in the GitHub UI would bypass the checks.
+3. Watch the **tag run**. Rust tests, dependency and workflow checks, and release integration tests must all pass. CI verifies the tag still resolves to the tested commit on `main`, then creates a source release with generated notes. Versions with a prerelease suffix are marked as prereleases.
+
+For a transient failure, rerun the original tag run. Manual workflow dispatch runs validation only. CI leaves existing releases and drafts untouched. For a code fix, merge a new version and push a new tag.
