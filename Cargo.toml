@@ -34,7 +34,7 @@ arrow-flight = "58.4"
 arrow-select = "58.4"
 axum = { version = "0.8", features = ["http2", "ws"] }
 bytes = "1"
-datafusion = { version = "54", optional = true }
+datafusion = { version = "56", optional = true }
 futures = "0.3"
 http-body-util = "0.1"
 iceberg = { version = "0.11", optional = true }
