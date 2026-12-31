@@ -13,6 +13,10 @@ Use the [local development guide](README.md#run-locally) to start Probe. File re
 3. Submit a pull request with the change, tests, and relevant screenshots or sanitized reproduction details.
 4. Resolve review threads and keep the branch current with `main`. Squash merging requires passing CI and approval from [@MarquisC](https://github.com/MarquisC), the code owner.
 
+Documentation-only PRs and pushes keep version, Compose, workflow and secret checks.
+The project site is checked separately. Code changes, tags and manual runs
+use the full build, dependency audits and integration suite.
+
 Every change to `main` goes through a pull request. Only @MarquisC can override review or CI requirements on a PR. Direct pushes, force-pushes and deletion of `main` are blocked for everyone.
 
 Open dependency updates manually. When upgrading Arrow, DataFusion or Iceberg, check that the versions work together and run the integration tests.
