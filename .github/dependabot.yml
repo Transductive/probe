@@ -72,3 +72,15 @@ updates:
       fixture-images-security:
         applies-to: security-updates
         patterns: ["*"]
+  - package-ecosystem: maven
+    directory: /infrastructure/smoke
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+    groups:
+      fixture-libraries:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      fixture-libraries-security:
+        applies-to: security-updates
+        patterns: ["*"]
