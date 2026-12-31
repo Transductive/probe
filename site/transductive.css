@@ -1,0 +1,32 @@
+/* Transductive OSS · v1 · https://transductive.github.io/design/ */
+@font-face {
+    font-family: "DM Sans";
+    src: url("fonts/dm-sans.woff2") format("woff2");
+    font-weight: 100 1000;
+    font-display: swap;
+}
+@font-face {
+    font-family: "IBM Plex Mono";
+    src: url("fonts/plex-mono-400.woff2") format("woff2");
+    font-display: swap;
+}
+@font-face {
+    font-family: "IBM Plex Mono";
+    src: url("fonts/plex-mono-600.woff2") format("woff2");
+    font-weight: 600;
+    font-display: swap;
+}
+
+:root {
+    color-scheme: light dark;
+    --paper: light-dark(#faf9f6, #202220);
+    --panel: light-dark(#fefdfb, #292c29);
+    --ink: light-dark(#242624, #eeefe8);
+    --quiet: light-dark(#626661, #b0b5ac);
+    --rule: light-dark(#ddded7, #3e453e);
+    --accent: light-dark(#496643, #9ec395);
+    --accent-ink: light-dark(#fff, #202220);
+    --wash: color-mix(in srgb, var(--accent) 10%, var(--paper));
+    --font-sans: "DM Sans", system-ui, sans-serif;
+    --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+}
