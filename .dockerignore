@@ -11,3 +11,4 @@ infrastructure/.env.*
 !infrastructure/.env.example
 web/node_modules
 web/dist
+site
