@@ -8,7 +8,7 @@ import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
-import org.apache.iceberg.data.GenericAppenderFactory;
+import org.apache.iceberg.data.GenericFileWriterFactory;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.deletes.PositionDelete;
@@ -49,17 +49,20 @@ public final class Seed {
         }
         throw new IllegalStateException("Incomplete smoke fixture. Reset the smoke stack and seed again.");
       }
-      var factory = new GenericAppenderFactory(table.schema(), table.spec());
+      var factory = new GenericFileWriterFactory.Builder(table)
+          .dataFileFormat(FileFormat.PARQUET)
+          .deleteFileFormat(FileFormat.PARQUET)
+          .build();
       var hot = writeData(table, factory, "hot", 0, 20_000);
       var cold = writeData(table, factory, "cold", 20_000, 32);
       table.newAppend().appendFile(hot).appendFile(cold).commit();
 
       var deletePath = table.location() + "/data/region=hot/delete.parquet";
-      var delete = factory.newPosDeleteWriter(
+      var delete = factory.newPositionDeleteWriter(
           EncryptedFiles.plainAsEncryptedOutput(table.io().newOutputFile(deletePath)),
-          FileFormat.PARQUET, partition(table, "hot"));
+          table.spec(), partition(table, "hot"));
       try (delete) {
-        delete.write(PositionDelete.<Record>create().set(hot.location(), 7, null));
+        delete.write(PositionDelete.<Record>create().set(hot.location(), 7));
       }
       table.newRowDelta().addDeletes(delete.toDeleteFile()).commit();
       System.out.println("Seeded 20,032 rows in two partitions with a V2 position delete");
@@ -67,12 +70,12 @@ public final class Seed {
   }
 
   private static DataFile writeData(
-      Table table, GenericAppenderFactory factory, String region, long first, int count)
+      Table table, GenericFileWriterFactory factory, String region, long first, int count)
       throws Exception {
     var path = table.location() + "/data/region=" + region + "/rows.parquet";
     var writer = factory.newDataWriter(
         EncryptedFiles.plainAsEncryptedOutput(table.io().newOutputFile(path)),
-        FileFormat.PARQUET, partition(table, region));
+        table.spec(), partition(table, region));
     try (writer) {
       var record = GenericRecord.create(table.schema());
       record.setField("region", region);
