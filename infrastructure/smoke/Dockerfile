@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 FROM python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a AS client
 WORKDIR /smoke
-RUN pip install --no-cache-dir pyarrow==22.0.0 websocket-client==1.9.0
+RUN pip install --no-cache-dir --only-binary=pyarrow pyarrow==26.0.1 websocket-client==1.9.0
 COPY smoke.py .
 ENTRYPOINT ["python", "-u", "smoke.py"]
 

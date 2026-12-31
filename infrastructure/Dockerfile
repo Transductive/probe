@@ -66,7 +66,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     if [ "$PROBE_BUILD_PROFILE" = dev ]; then cp target/debug/probe /probe; else cp "target/$PROBE_BUILD_PROFILE/probe" /probe; fi
 RUN install -d -o 65532 -g 65532 -m 0755 /runtime-data
 
-FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:8d154854285799e1f29d173513103a977f92d5445dd67477cda6d81c63f6042d
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:ec0f05adaabc2f25e9c7c762d168a95bc9b5d094cabd524dd56f034279cf1a77
 COPY --from=build /probe /usr/local/bin/probe
 COPY --from=ui /web/dist /usr/local/share/probe/ui
 COPY --from=build --chown=65532:65532 /runtime-data /var/lib/probe
