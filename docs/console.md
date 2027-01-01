@@ -18,6 +18,49 @@ For an API lookup, read `query.engine_uuid` from `GET /v1/admin/queries/{id}` or
 
 This snapshot covers the entire engine at the time of the lookup. Use the query's timing and telemetry from the same interval to investigate pressure during an earlier execution. [Explore a sample query trace](https://transductive.github.io/probe/#example).
 
+## When a Query Holds the Last Slot
+
+Use a disposable local instance to see how an engine can reach its
+concurrency limit with CPU to spare. From the repository root, start
+one engine with one slot and a one-row limit for inline results.
+
+```sh
+PROBE_POOL_SIZE=1 PROBE_ENGINE_CONCURRENCY=1 PROBE_INLINE_ROWS=1 \
+  docker compose -p probe-slots -f infrastructure/compose.yaml up -d --build
+```
+
+Open the [Query Console](http://localhost:8080/) and submit this request
+from a terminal using curl with HTTP/2 support. The query generates its
+own rows, so it needs no external catalog.
+
+```sh
+curl --http2-prior-knowledge -i http://localhost:8080/v1/query \
+  -H 'Content-Type: application/json' \
+  -d '{"catalog":"local","database":"public","sql":"SELECT * FROM generate_series(1, 100000)"}'
+```
+
+1. **Leave the cursor unclaimed.** The HTTP 202 response includes a
+   `cursor_url`. Select the query in the console and match its **Engine
+   UUID** to the engine. Watch **Cursor Wait** increase. The
+   engine has one active query against a limit of one, so concurrency
+   alone puts it at saturation.
+2. **Submit another query.** Run [the small HTTP example](queries.md#http-api)
+   in a second terminal. With the default admission policy, it waits in
+   the queue and has no engine assignment yet.
+3. **Consume the first result.** In the first terminal, run
+   `curl --http2-prior-knowledge -sS 'http://localhost:8080<cursor_url>' -o /dev/null`.
+   Replace `<cursor_url>` with the entire returned path, including its
+   format parameter. Once the first query releases its slot, the second
+   can run.
+
+The default cursor lifetime is 60 seconds and the admission deadline is
+30 seconds. If either expires, repeat with a fresh cursor. Stop the local
+instance with `docker compose -p probe-slots -f infrastructure/compose.yaml down`.
+
+This example uses a query that still has batches to produce. A cursor
+can also outlive execution. In that case a client may still be waiting
+to collect the result after the engine has released its slot.
+
 ## Query Flow and History
 
 The Compose build includes the React console at [http://localhost:8080](http://localhost:8080). The query flow tree receives server-sent events from `GET /v1/admin/events`: an initial snapshot, resource snapshots every 250 ms, and query lifecycle, batch progress, and result delivery events. The event buffer is bounded, progress is coalesced per query, and lagging or reconnecting listeners resynchronize with a fresh snapshot. `GET /v1/admin` returns the current state. Output branches count batches and rows emitted by the actual consuming endpoint, including cursors claimed over a different protocol.

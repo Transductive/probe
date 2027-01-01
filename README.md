@@ -1,24 +1,27 @@
 # Probe
 
-With Probe, we study how much work a pool of query engines can handle
-within a fixed resource budget. We trace each query to the engine that
-runs it to understand how saturation affects queueing and response time.
+Probe explores distributed data engineering through the lens of
+high-performance query executors operating on modern data lakes backed
+by object storage.
 
-Probe runs read-only SQL against Apache Iceberg tables using Apache
-DataFusion. Clients submit queries over HTTP, Arrow Flight or GraphQL.
-The [engine pool benchmark](docs/testing.md#engine-pool-benchmark) varies
-the number of engines while holding the CPU and memory budget fixed.
+We use [Apache DataFusion](https://datafusion.apache.org/) and
+[Apache Iceberg](https://iceberg.apache.org/) to study how much analytical
+work a single node can handle, how query engines reach saturation, and
+when a query benefits from running across multiple machines.
 
-## Following a Query
+## Single-Node Execution
 
-A small HTTP result comes back as JSON. For a larger result, Probe can
-return a cursor. The client can claim it once, over HTTP or Flight.
-The Query Inspector shows which engine owns the query and how much time
-it spent planning, executing and waiting for delivery.
+Written in Rust, DataFusion runs vectorized operations on
+[Apache Arrow](https://arrow.apache.org/) record batches across multiple
+CPU cores. Probe uses DataFusion to run read-only SQL against Iceberg
+tables. Clients submit queries over HTTP, Arrow Flight or GraphQL.
 
-An engine's saturation score describes its **current** load. To investigate
-a past slowdown, match the query's engine UUID to telemetry from the same
-interval. [Trace a query to its engine](docs/console.md#trace-a-query-to-its-engine).
+Our [engine pool benchmark](docs/testing.md#engine-pool-benchmark) establishes
+a single-node baseline. We vary the number of engines sharing a fixed CPU
+and memory budget and compare throughput and latency. We
+[trace each admitted query to its engine](docs/console.md#trace-a-query-to-its-engine)
+to measure how long it occupies a slot, including time spent
+[waiting for a client to consume results](docs/console.md#when-a-query-holds-the-last-slot).
 
 > **Alpha.** Probe has no built-in authentication. The HTTP catalog API can
 > create namespaces and tables, and the console exposes SQL. Keep the service
