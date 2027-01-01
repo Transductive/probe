@@ -1,9 +1,9 @@
 # Probe
 
-Probe runs read-only SQL against Apache Iceberg tables. It uses a pool of
-Apache DataFusion engines and returns results over HTTP, Arrow Flight or
-GraphQL. The client controls how quickly Probe reads batches from the engine.
-A slow client can keep an engine slot occupied even when CPU use is low.
+Probe is a service for running read-only SQL against Apache Iceberg tables.
+Applications share a pool of Apache DataFusion engines over HTTP, Arrow
+Flight or GraphQL. To investigate a slow query, operators can see where
+it spent its time and check the load on the engine that ran it.
 
 ## Following a Query
 
