@@ -1,0 +1,28 @@
+# Service boundaries
+
+Probe runs as a modular monolith by default. [The binary](../src/main.rs) wires the HTTP, GraphQL, and Flight [ingress](../src/ingress/mod.rs) to the [embedded backend](../src/local/mod.rs). The ingress accepts separate [query, catalog, and admin service ports](../src/contract.rs). It handles public routes, protocol errors, Arrow encoding, and client metadata. The embedded backend owns admission, engine routing, query deadlines, cursor storage, and Iceberg catalog clients.
+
+The ingress library builds without the `embedded` feature, which removes DataFusion and the Iceberg catalog SDKs from its dependency tree. The query port exchanges Arrow schemas and pull-based batch sources. Dropping a batch source is the cancellation boundary. Cursor claims are asynchronous and use a shared opaque token across HTTP and Flight.
+
+A standalone ingress can use a remote implementation of these ports. Its query adapter would select an execution replica for each new submission and keep the stream attached to it. Cursor tokens and query IDs need issuer affinity so a cursor that starts over HTTP can be claimed over Flight and the inspector can find the owning replica. A claimed cursor stays single-use. Each replica runs its own engine admission policy and catalog clients. The bundled binary supplies the in-process implementation.
+
+## Developer Documentation
+
+Run `mise run docs` and open `target/rustdoc/probe/index.html` to browse the service ports, configuration, resource reporting, and internal implementation modules. Rustdoc includes the private modules for contributors and CI checks public API documentation coverage and documentation links.
+
+| Area | Entry Point |
+| --- | --- |
+| Service startup, composition and drain | [src/main.rs](../src/main.rs) |
+| Protocol-independent service ports and wire types | [src/contract.rs](../src/contract.rs) |
+| HTTP, GraphQL, Flight routing and capacity | [src/ingress/mod.rs](../src/ingress/mod.rs) |
+| Shared result memory accounting | [src/limits.rs](../src/limits.rs) |
+| Engine lifecycle and admission | [src/local/engine.rs](../src/local/engine.rs) |
+| FIFO queue implementations | [src/local/admission/mod.rs](../src/local/admission/mod.rs) |
+| Preview and cursor ownership | [src/local/results.rs](../src/local/results.rs) |
+| Catalog management and recovery | [src/local/catalog.rs](../src/local/catalog.rs) |
+| Storage request backpressure | [src/local/storage_io.rs](../src/local/storage_io.rs) |
+| Fleet observations and scaling | [src/ingress/backend_monitor.rs](../src/ingress/backend_monitor.rs) |
+
+---
+
+Previous · [Configuration reference](configuration.md)   |   [Contents](../README.md)   |   Next · [Tests and benchmarks](testing.md)
