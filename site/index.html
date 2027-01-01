@@ -22,7 +22,7 @@
         <p>Query Apache Iceberg with read-only SQL. Follow each query to its DataFusion engine and see when that engine reaches a resource limit.</p>
         <div class="links">
             <a href="#start">Get started <span aria-hidden="true">→</span></a>
-            <a href="https://github.com/Transductive/probe/#admin-console-and-api-reference">Query Console guide <span aria-hidden="true">↗</span></a>
+            <a href="https://github.com/Transductive/probe/blob/main/docs/console.md">Query Console guide <span aria-hidden="true">↗</span></a>
         </div>
     </header>
 
@@ -48,7 +48,7 @@
             <p>Open a query tile in Query Flow. Find <strong>Engine UUID</strong> in the Query Inspector and match it to the engine card. A queued query can still be unassigned.</p>
             <p>For an API lookup, read <code>query.engine_uuid</code> from <code>GET /v1/admin/queries/{id}</code>, then call <code>GET /v1/engines/{uuid}</code> on the same backend. Check <code>saturation_reasons</code> for the limits reached and <code>accepting_queries</code> for current admission eligibility.</p>
             <p>Each meter compares usage with its limit. The highest ratio is the saturation score. At 1.00× or higher the engine is saturated.</p>
-            <p>The engine endpoint reports its current load. It cannot reconstruct the load at the time of an earlier query. <a href="https://github.com/Transductive/probe/#trace-a-query-to-its-engine">Read the guide ↗</a></p>
+            <p>The engine endpoint reports its current load. It cannot reconstruct the load at the time of an earlier query. <a href="https://github.com/Transductive/probe/blob/main/docs/console.md#trace-a-query-to-its-engine">Read the guide ↗</a></p>
         </details>
     </section>
 
@@ -76,11 +76,11 @@
             <a href="https://github.com/Transductive/probe/blob/main/CONTRIBUTING.md">Contributing ↗</a>
         </div>
         <div class="guides">
-            <a href="https://github.com/Transductive/probe/#trace-a-query-to-its-engine"><span>Engine saturation ↗</span> Match a query to its engine and check resource limits.</a>
-            <a href="https://github.com/Transductive/probe/#http-api"><span>HTTP API ↗</span> Submit SQL and follow the engine UUID in the response.</a>
-            <a href="https://github.com/Transductive/probe/#aws-glue-and-s3"><span>Iceberg catalogs ↗</span> Connect an AWS Glue catalog and an S3 warehouse.</a>
-            <a href="https://github.com/Transductive/probe/#arrow-flight"><span>Arrow Flight ↗</span> Read native Arrow batches with a Flight client.</a>
-            <a href="https://github.com/Transductive/probe/#graphql"><span>GraphQL ↗</span> Submit SQL and subscribe to result batches.</a>
+            <a href="https://github.com/Transductive/probe/blob/main/docs/console.md#trace-a-query-to-its-engine"><span>Engine saturation ↗</span> Match a query to its engine and check resource limits.</a>
+            <a href="https://github.com/Transductive/probe/blob/main/docs/queries.md#http-api"><span>HTTP API ↗</span> Submit SQL and follow the engine UUID in the response.</a>
+            <a href="https://github.com/Transductive/probe/blob/main/docs/catalogs.md#aws-glue-and-s3"><span>Iceberg catalogs ↗</span> Connect an AWS Glue catalog and an S3 warehouse.</a>
+            <a href="https://github.com/Transductive/probe/blob/main/docs/queries.md#arrow-flight"><span>Arrow Flight ↗</span> Read native Arrow batches with a Flight client.</a>
+            <a href="https://github.com/Transductive/probe/blob/main/docs/queries.md#graphql"><span>GraphQL ↗</span> Submit SQL and subscribe to result batches.</a>
         </div>
     </section>
 </main>
