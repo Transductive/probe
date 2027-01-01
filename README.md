@@ -1,9 +1,13 @@
 # Probe
 
-Probe is a service for running read-only SQL against Apache Iceberg tables.
-Applications share a pool of Apache DataFusion engines over HTTP, Arrow
-Flight or GraphQL. To investigate a slow query, operators can see where
-it spent its time and check the load on the engine that ran it.
+With Probe, we study how much work a pool of query engines can handle
+within a fixed resource budget. We trace each query to the engine that
+runs it to understand how saturation affects queueing and response time.
+
+Probe runs read-only SQL against Apache Iceberg tables using Apache
+DataFusion. Clients submit queries over HTTP, Arrow Flight or GraphQL.
+The [engine pool benchmark](docs/testing.md#engine-pool-benchmark) varies
+the number of engines while holding the CPU and memory budget fixed.
 
 ## Following a Query
 
@@ -34,4 +38,4 @@ the built-in catalog. The first query needs no external storage.
 7. [Service boundaries](docs/architecture.md). Follow a request from ingress to the engine pool and back.
 8. [Tests and benchmarks](docs/testing.md). Exercise admission and Iceberg with disposable fixtures.
 
-[Project site](https://transductive.github.io/probe/) · [Releases](https://github.com/Transductive/probe/releases) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Apache 2.0](LICENSE)
+[Transductive OSS](https://transductive.github.io/) · [Project site](https://transductive.github.io/probe/) · [Releases](https://github.com/Transductive/probe/releases) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Apache 2.0](LICENSE)
