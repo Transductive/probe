@@ -4,7 +4,7 @@ Use the [bug report form](https://github.com/Transductive/probe/issues/new/choos
 for a reproducible issue. Use synthetic SQL and remove credentials, private
 catalog names and customer data. [Report security issues privately](SECURITY.md).
 
-## Run locally
+## Run Locally
 
 With Docker and Compose installed, run the following from a checkout
 of the branch you are testing. The standalone service needs no external
@@ -21,7 +21,7 @@ with `git clone --branch v0.0.1-alpha https://github.com/Transductive/probe.git`
 and run the same command from that checkout. Keep both listeners private.
 The [deployment guide](docs/deployment.md) covers credentials, limits and persistent storage.
 
-## Build and test
+## Build and Test
 
 The root [mise.toml](mise.toml) pins Rust, Node.js and pnpm, and exposes the development and Compose workflows. Install [mise](https://mise.jdx.dev/) and run `mise install` from the repository root. The build, test and lint tasks use the same container toolchains as the release and CI workflows.
 
@@ -52,7 +52,23 @@ Probe listens on `127.0.0.1:8080` for HTTP (including cleartext HTTP/2) and `127
 See [service boundaries](docs/architecture.md) for the source map and
 [tests and benchmarks](docs/testing.md) for integration fixtures.
 
-## Console and generated references
+## Debugging in RustRover
+
+Inspect an engine that rejects a query even though it has no active queries. This test runs the embedded engine in memory without a catalog service.
+
+1. Open the repository root in RustRover. Use the Rust version pinned in [mise.toml](mise.toml) and keep the default `embedded` feature enabled.
+2. In [engine.rs](src/local/engine.rs), set a breakpoint on `assert_eq!(load.memory_reserved_bytes, 600 * 1024);` in the memory pressure test.
+3. Open **Run → Edit Configurations**, add a [Cargo configuration](https://www.jetbrains.com/help/rust/performing-tests.html) and set the working directory to the repository root. Paste the following line into **Command**. RustRover supplies the `cargo` executable.
+
+```text
+test --locked --lib --config profile.test.package.probe.debug=2 memory_pressure_rejects_admission_even_without_active_queries
+```
+
+Choose **Debug** on that configuration. Inspect `load.active_queries`, `load.memory_reserved_bytes` and `load.saturated`. The engine has zero active queries and 614,400 bytes reserved, above its 50% threshold for a 1 MiB pool. Step through the admission check and the release of the reservation. The next request is admitted.
+
+The development profile disables debug information. This [Cargo override](https://doc.rust-lang.org/cargo/reference/profiles.html#overrides) restores symbols for the probe package for this test build only. Keep it in the IDE configuration so the shared build stays unchanged.
+
+## Console and Generated References
 
 For frontend development, run `pnpm install` and `pnpm dev` in `web/` while Probe is running. To serve the UI with a locally compiled Probe, run `pnpm build` in `web/`. The service serves `web/dist` by default (override with `PROBE_UI_DIR`).
 

@@ -5,7 +5,7 @@ Apache DataFusion engines and returns results over HTTP, Arrow Flight or
 GraphQL. The client controls how quickly Probe reads batches from the engine.
 A slow client can keep an engine slot occupied even when CPU use is low.
 
-## Following a query
+## Following a Query
 
 A small HTTP result comes back as JSON. For a larger result, Probe can
 return a cursor. The client can claim it once, over HTTP or Flight.

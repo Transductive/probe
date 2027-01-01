@@ -1,4 +1,4 @@
-# Configuration reference
+# Configuration Reference
 
 Look up the service defaults below. The [Compose deployment](deployment.md)
 also has host-side settings for ports, mounts and resource limits.
@@ -12,7 +12,7 @@ for the `PROBE_MONITOR_*` settings.
 | `PROBE_HTTP_ADDR` | `127.0.0.1:8080` | HTTP listener |
 | `PROBE_FLIGHT_ADDR` | `127.0.0.1:50051` | Flight gRPC listener |
 
-## Engines and memory
+## Engines and Memory
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
@@ -27,7 +27,7 @@ for the `PROBE_MONITOR_*` settings.
 | `PROBE_BACKEND_CPU_THRESHOLD` | `0.85` | Shared CPU admission threshold across measured backend constraints |
 | `PROBE_BACKEND_MEMORY_THRESHOLD` | `0.85` | Shared memory working-set admission threshold |
 
-## Spill and resource domains
+## Spill and Resource Domains
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
@@ -39,7 +39,7 @@ for the `PROBE_MONITOR_*` settings.
 | `PROBE_SPILL_MIN_FREE_BYTES` | `1073741824` | Minimum available filesystem space reserved for other use |
 | `PROBE_RESOURCE_DOMAIN` | auto | Stable shared node identity for expansion recommendations |
 
-## Admission queues
+## Admission Queues
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
@@ -67,7 +67,7 @@ for the `PROBE_MONITOR_*` settings.
 | `PROBE_CATALOG_FAIL_FAST_BOOT` | `false` | Require every boot catalog to connect before starting the service |
 | `PROBE_CATALOG_RECONNECT_MS` | `5000` | Initial retry delay for unconnected boot/runtime catalogs. Exponential backoff up to 60 seconds |
 
-## Storage and Iceberg reads
+## Storage and Iceberg Reads
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
@@ -82,7 +82,7 @@ for the `PROBE_MONITOR_*` settings.
 | `PROBE_STORAGE_BREAKER_COOLDOWN_MS` | `30000` | Recovery probe delay for storage circuit |
 | `PROBE_STORAGE_CALL_TIMEOUT_MS` | `10000` | Deadline for storage permit acquisition and separately for each actual read operation |
 
-## Results and encoding
+## Results and Encoding
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
@@ -93,7 +93,7 @@ for the `PROBE_MONITOR_*` settings.
 | `PROBE_MAX_CURSOR_BYTES` | `67108864` | Maximum retained Arrow memory per cursor preview |
 | `PROBE_MAX_ENCODED_BYTES` | `67108864` | Maximum encoded result chunk or response per encoder |
 
-## Requests and subscriptions
+## Requests and Subscriptions
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
@@ -106,7 +106,7 @@ for the `PROBE_MONITOR_*` settings.
 | `PROBE_MAX_WS_OPERATIONS` | `8` | Maximum ongoing operations per GraphQL WebSocket |
 | `PROBE_WS_ALLOWED_ORIGINS` | unset | Additional comma-separated allowed browser origins |
 
-## Cursors and query history
+## Cursors and Query History
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
@@ -115,7 +115,7 @@ for the `PROBE_MONITOR_*` settings.
 | `PROBE_QUERY_HISTORY_CAPACITY` | `128` | Maximum retained terminal query records per backend. Zero disables completed history |
 | `PROBE_QUERY_HISTORY_TTL_SECONDS` | `3600` | Retention from terminal execution and delivery. Zero uses capacity alone |
 
-## Timeouts and connections
+## Timeouts and Connections
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
@@ -128,7 +128,7 @@ for the `PROBE_MONITOR_*` settings.
 | `PROBE_CONNECTION_IDLE_TIMEOUT_MS` | `60000` | Close an established HTTP or Flight connection after this time without an active request |
 | `PROBE_DRAIN_TIMEOUT_MS` | `15000` | Shared deadline for admitted execution, unclaimed cursors and active result delivery on shutdown |
 
-## Console and telemetry
+## Console and Telemetry
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |

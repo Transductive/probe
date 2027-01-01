@@ -1,10 +1,10 @@
-# Tests and benchmarks
+# Tests and Benchmarks
 
 Run these commands from the repository root. Start with the Rust tests,
 then choose a fixture for the behavior you changed. The integration examples
 use Docker. See [Contributing](../CONTRIBUTING.md) for toolchain setup.
 
-## Rust tests
+## Rust Tests
 
 ```sh
 cargo test --locked

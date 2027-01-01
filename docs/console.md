@@ -1,4 +1,4 @@
-# Query inspection
+# Query Inspection
 
 Open the [Query Console](http://localhost:8080/) after [starting Probe](../CONTRIBUTING.md#run-locally).
 An active query can be computing, waiting for a cursor claim or delivering
@@ -8,7 +8,7 @@ a result. Start with the query's engine assignment before interpreting load.
 
 *The live Query Console during a synthetic workload. Each query is inspectable, including its SQL, client attribution, and engine assignment.*
 
-## Trace a query to its engine
+## Trace a Query to Its Engine
 
 1. Select a query tile in Query Flow or a row in query history. The Query Inspector shows the assigned **Engine** and **Engine UUID**. A queued query can still be unassigned.
 2. Match the UUID to the DataFusion engine in the same backend. The console displays engine ID `1` as **Engine 02**. The UUID identifies that engine instance until restart.
@@ -18,7 +18,7 @@ For an API lookup, read `query.engine_uuid` from `GET /v1/admin/queries/{id}` or
 
 This snapshot covers the entire engine at the time of the lookup. Use the query's timing and telemetry from the same interval to investigate pressure during an earlier execution. [Explore a sample query trace](https://transductive.github.io/probe/#example).
 
-## Query flow and history
+## Query Flow and History
 
 The Compose build includes the React console at [http://localhost:8080](http://localhost:8080). The query flow tree receives server-sent events from `GET /v1/admin/events`: an initial snapshot, resource snapshots every 250 ms, and query lifecycle, batch progress, and result delivery events. The event buffer is bounded, progress is coalesced per query, and lagging or reconnecting listeners resynchronize with a fresh snapshot. `GET /v1/admin` returns the current state. Output branches count batches and rows emitted by the actual consuming endpoint, including cursors claimed over a different protocol.
 
@@ -34,7 +34,7 @@ The status snapshot reports configured retention and retained record count. The 
 
 *Query Inspector for a synthetic query awaiting cursor redemption, with native execution profile and operator metrics.*
 
-## Execution and delivery
+## Execution and Delivery
 
 Execution and delivery have independent statuses. Unclaimed cursors and ongoing deliveries remain inspectable and cancellable after their engine releases its slot, even with completed history disabled. The history retention clock starts after both lifecycles terminate. The traffic snapshot separately counts abandoned cursor deliveries.
 
@@ -46,17 +46,17 @@ Query details include a bounded physical execution profile with observed DataFus
 
 The inspector breaks engine slot time into Planning, Execution, Cursor Wait, and Delivery Wait. Execution includes asynchronous work inside DataFusion, including storage reads. Delivery Wait measures time between iterator polls while Probe waits for the consumer, including serialization and backpressure. Prometheus receives the active slots per phase (`probe_engine_slots`) and the completed-query phase duration histogram (`probe_query_slot_phase_duration_seconds`), each labeled by engine and phase.
 
-## Catalog explorer
+## Catalog Explorer
 
 The [catalog explorer](http://localhost:8080/#/catalogs) browses registered catalogs, databases and tables, and provides forms for adding REST and Glue catalogs, creating namespaces, creating Iceberg tables from schema JSON, or registering existing table metadata. Catalog listings report independent metadata and storage circuits, consecutive failures, cooldown, and concurrency.
 
 A circuit opens on repeated upstream errors or timeouts, rejects new queries before engine admission, and allows one recovery operation after the cooldown. Missing files and ordinary catalog domain errors do not open the circuits. The concurrency limits remain active with circuit breaking disabled. Storage reads acquire catalog, engine and pool permits before issuing requests and release them on success, error or cancellation. Iceberg scan planning and range concurrency use explicit settings and Arrow batches use the engine's configured batch size. Engine and pool storage telemetry includes outstanding I/O and configured limits. Catalogs that cannot connect at startup retry in the background with bounded exponential backoff. `PROBE_CATALOG_FAIL_FAST_BOOT=true` preserves required boot catalog behavior.
 
-## SQL workspace
+## SQL Workspace
 
 The [SQL workspace](http://localhost:8080/#/sql) includes Monaco SQL highlighting, catalog and database selectors, a table browser, query cancellation, result metrics and a paginated preview. Open a table from the catalog explorer to generate a limited SELECT. The workspace decodes native Arrow IPC batches as they arrive. The preview retains up to 1,000 rows (fewer for wide results), while row and batch counts cover the full stream. Arrow IPC downloads preserve the original result bytes. NDJSON downloads encode the captured Arrow rows. The browser bounds the download buffer at 64 MiB. For larger results the explicit rerun-and-save controls stream a fresh native Arrow or NDJSON response directly to a file in a browser that supports the File System Access API.
 
-## API references
+## API References
 
 Visit [http://localhost:8080/docs](http://localhost:8080/docs) for the integrated references.
 

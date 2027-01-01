@@ -1,10 +1,10 @@
-# Iceberg catalogs
+# Iceberg Catalogs
 
 Use a boot catalog for a connection that belongs to the deployment. Register a
 catalog through HTTP to add it while Probe is running. The management routes
 can change catalog metadata even though the SQL interface is read-only.
 
-## Startup configuration
+## Startup Configuration
 
 Boot-time Iceberg catalogs are loaded from [config/catalogs.json](../config/catalogs.json), or the file specified by `PROBE_CATALOG_CONFIG`. The file ships with an empty catalog list. The built-in `local.public` development catalog is always available. See [catalogs.example.json](../catalogs.example.json) for REST and Glue configurations. The properties are passed to the respective Iceberg catalog builders. Use the service's AWS credential chain or configure catalog/storage credentials through your deployment environment. Query requests select a registered catalog by name.
 

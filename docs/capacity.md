@@ -1,11 +1,11 @@
-# Admission and capacity
+# Admission and Capacity
 
 Start with the scope of the delay. Did the request reach an engine?
 Check admission and queueing first, then compare the engine with the pool
 and the other backends. [The console](console.md) shows the assignment for
 an individual query.
 
-## Admission and timeouts
+## Admission and Timeouts
 
 With admission enabled, HTTP, GraphQL, and Flight share a bounded FIFO queue. The backend first compares aggregate CPU and memory pressure to the backend thresholds. If there is shared headroom, it selects an engine whose measured CPU and DataFusion reservations are below the engine thresholds and whose query-count ceiling has room. When CPU sampling is available, an engine with active work waits for a fresh CPU reading after each admission before increasing concurrency again. With the default three engines, up to 12 queries can hold reservations when there is resource headroom, and 64 can wait. Least-used routing chooses the lowest normalized CPU or memory pressure, using active query count to break ties. A query holds its reservation until the batch stream finishes, is dropped, or its unclaimed cursor expires.
 
@@ -56,7 +56,7 @@ Set `PROBE_MONITOR_ENDPOINTS` to a comma-separated list of backend origins or `/
 | `PROBE_MONITOR_BASELINE_MAX_AGE_SECONDS` | `86400` | Maximum age of a throughput comparison baseline |
 | `PROBE_MONITOR_STATE_FILE` | `config/monitor.runtime.json` | Persistent baseline file. Empty disables persistence |
 
-## Reading the monitor
+## Reading the Monitor
 
 The monitor looks for sustained demand across every ready backend using saturation and queue samples, cumulative capacity rejections, and P95 queue wait. Each pool advertises cumulative query outcomes, Arrow output, latency histograms, slot phases and a fixed-size hashed query mix. Window rates and fleet-wide latency estimates combine SQL execution and schema planning from counter and histogram deltas, including activity between polls. Record and Arrow byte counts measure actual data output, and schema planning retains its own metrics for drill-down.
 
@@ -68,19 +68,19 @@ After an engine-count increase, the monitor compares completed operations per se
 
 Linux capacity telemetry samples the backend's cgroup v2, visible parent cgroups, effective CPU set and host. Windows capacity telemetry uses host CPU and physical memory. Set container or pod limits to constrain the backend's resource budget. Unmeasured capacity yields `insufficient_data` when it prevents a decision. The recommendation is advisory. Probe does not resize pools or route SQL using these observations.
 
-### Memory accounting
+### Memory Accounting
 
 The engine list's `resources` object exposes the aggregate gate, all measured CPU and memory constraints, remaining headroom and the memory breakdown. `process.rss_bytes` measures total resident process memory. `process.rust_heap_live_bytes` counts live Rust allocator requests, including Arrow allocations made through the allocator. Anonymous, mapped-file and shared resident pages, cgroup file cache, DataFusion reservations, retained result buffers and DataFusion metadata caches are overlapping views of the same allocations. They must not be added together.
 
 The disk manager reports spill bytes and active spill files separately from RAM. Linux admission uses the cgroup's working set, subtracting reclaimable inactive file pages while retaining dirty and writeback pages in its pressure estimate. The raw cgroup memory charge is also reported.
 
-### Spill limits
+### Spill Limits
 
 Use `PROBE_SPILL_ENABLED`, `PROBE_SPILL_DIR`, `PROBE_POOL_SPILL_LIMIT_BYTES`, `PROBE_POOL_SPILL_THRESHOLD`, `PROBE_ENGINE_SPILL_LIMIT_BYTES`, and `PROBE_SPILL_MIN_FREE_BYTES` to configure DataFusion's temporary storage. The default pool budget is 100 GiB, capped at startup by filesystem availability minus 1 GiB of reserved free space. Probe divides the effective budget among the engines and applies any smaller explicit per-engine limit. Each engine receives its own spill directory inside the configured location (or the OS temporary directory).
 
 Before admitting a query, Probe sums the engines' current spill usage and applies the pool threshold (85% by default), as well as the filesystem free-space reserve. Saturation invokes the configured admission policy. Set the threshold to `1.0` to admit up to the full effective budget. The `resources.disk` object and `probe.backend.spill` metrics expose the native quota, admission limit, remaining headroom and available filesystem space. Existing queries continue under stock DataFusion's per-engine spill quotas, which are checked after writes.
 
-## Ingress and storage pressure
+## Ingress and Storage Pressure
 
 - Query submission rejections at ingress contribute to the pool's submitted and capacity-rejected workload counters. Cursor and other ingress rejections have separate counters. `probe.ingress.rejected` reports the transport and request kind even when the request never reaches an engine.
 - `probe.ingress.connections.active`, `probe.ingress.connections.rejected`, and `probe.ingress.connections.timeout` expose socket capacity usage, connection-limit rejections and header/idle deadlines by transport. These connections are measured independently of engine admission.

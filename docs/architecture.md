@@ -1,4 +1,4 @@
-# Service boundaries
+# Service Boundaries
 
 Probe runs as a modular monolith by default. [The binary](../src/main.rs) wires the HTTP, GraphQL, and Flight [ingress](../src/ingress/mod.rs) to the [embedded backend](../src/local/mod.rs). The ingress accepts separate [query, catalog, and admin service ports](../src/contract.rs). It handles public routes, protocol errors, Arrow encoding, and client metadata. The embedded backend owns admission, engine routing, query deadlines, cursor storage, and Iceberg catalog clients.
 

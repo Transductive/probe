@@ -1,4 +1,4 @@
-# Submitting a query
+# Submitting a Query
 
 All three clients below run `SELECT 42 AS answer` against the built-in
 `local.public` catalog and database. Start a [local instance](../CONTRIBUTING.md#run-locally)
@@ -38,17 +38,17 @@ Non-string map keys are serialized as JSON string keys using Arrow's display for
 
 Native Arrow preserves the original schema and numeric types. HTTP Arrow uses `application/vnd.apache.arrow.stream`. Set `response_type` in the query request to `json`, `ndjson`, or `arrow` to select inline representation and the suggested cursor format. A cursor's `format` parameter can override that preference.
 
-### Cursor lifetime
+### Cursor Lifetime
 
 Each cursor is single-use across protocols, expires automatically, and cancellation drops the active query iterator. HTTP HEAD returns 405 and preserves the cursor for a later GET or Flight DoGet.
 
 For a direct streaming POST response, set `"stream": true` with `response_type` set to `arrow` or `ndjson`. This streams the original batch iterator immediately after planning. Each batch is pulled on demand through a one-batch channel and may be sliced along row boundaries into fitting encoded chunks. An individual row or required schema that exceeds the encoded limit returns an error.
 
-### Result limits
+### Result Limits
 
 Automatic inline/cursor selection retains inspected Arrow batches in Probe while checking result size, including the complete inline JSON response envelope. An oversized inline preview is promoted to a cursor using the same query and buffered batches. Cursor expiry begins when the response has completed and the ticket buffer has been released by the transport. That preview memory is attributed to its engine as `buffered_result_bytes`. JSON encoding can allocate additional transient buffers outside DataFusion's reservation accounting, and DataFusion operators may hold their own execution state.
 
-### Query and engine identifiers
+### Query and Engine Identifiers
 
 Successful query and cursor responses include `X-Probe-Query-Id`, `X-Probe-Engine-Id` (zero-based pool index), `X-Probe-Engine-UUID`, and `X-Probe-Backend-UUID`. JSON envelopes carry the same identities. Flight includes these values in response metadata and GraphQL exposes them as selectable fields on its result and batch types. Disconnecting cancels the stream and releases its engine reservation.
 
@@ -93,7 +93,7 @@ query {
 }
 ```
 
-### Batch subscriptions
+### Batch Subscriptions
 
 For streaming reads, open `ws://localhost:8080/graphql` using the GraphQL WebSocket subprotocol `graphql-transport-ws` and subscribe to `sqlBatches`.
 

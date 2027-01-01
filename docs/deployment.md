@@ -5,7 +5,7 @@ configure access. The catalog API can write metadata and the console can
 show query text. Review [catalog credentials](catalogs.md) before exposing
 either endpoint.
 
-## Start the service
+## Start the Service
 
 Copy [infrastructure/.env.example](../infrastructure/.env.example) to `infrastructure/.env` and set the values for the target host. From the repository root, start the standalone service.
 
@@ -17,7 +17,7 @@ Compose publishes HTTP and Flight on `PROBE_HOST_BIND` (loopback by default) usi
 
 The multi-stage Docker build compiles an optimized, symbol-stripped Rust executable and the React console. The pinned Chainguard `glibc-dynamic` runtime contains the executable, console assets, and required system libraries. Its entrypoint runs Probe directly as UID 65532. Ensure existing persistent volumes from older root-running images are writable by that UID before upgrading.
 
-## Access and persistence
+## Access and Persistence
 
 - Put public access behind an authenticated TLS gateway, or keep Probe on a trusted private network. The API, console, SQL inspector, and HTTP catalog management routes have no built-in authentication. The gateway needs to preserve streaming for HTTP cursors and SSE, WebSocket upgrades for GraphQL subscriptions, and HTTP/2 for Flight. Use `GET /health` for the HTTP health check. Enforce separate permissions at the gateway for catalog writes, credential and storage access, query inspection, and admin telemetry.
 - Mount the boot catalog file read-only with `PROBE_CATALOG_CONFIG_FILE`, using [catalogs.example.json](../catalogs.example.json) as the REST and Glue reference. Use endpoints reachable from the container. Give the service credentials for its Iceberg catalog and object store through the platform's workload identity or secret injection. For a direct container deployment, mount a writable directory for `PROBE_CATALOG_REGISTRY`, owned by UID 65532. Compose provides the `probe-catalogs` volume. Back it up if you use the catalog management routes.
@@ -26,7 +26,7 @@ The multi-stage Docker build compiles an optimized, symbol-stripped Rust executa
 
 - Route cursor claims and Flight ticket redemption to the instance that issued them. Cursor iterators, admission, and query history live in each process. Keep replica boot catalogs consistent and coordinate runtime catalog changes outside of Probe before operating multiple instances.
 
-## Compute, memory and spill
+## Compute, Memory and Spill
 
 - Set `PROBE_CONTAINER_CPUS` and `PROBE_CONTAINER_MEMORY` to the container budget. Size the engine worker count against CPU capacity and leave memory headroom above `PROBE_POOL_SIZE × PROBE_ENGINE_MEMORY_BYTES` for Arrow buffers, catalog clients, and the rest of the process. For bounded request wait, use `queue_with_deadline` and set `PROBE_QUEUE_DEADLINE_MS` below the gateway request timeout.
 - Compose defaults to six CPUs and 4 GiB of process memory. The result budget accounts for retained Arrow data, active batch encoding work, and output buffers as their allocated capacity grows. Transport-owned buffers retain their reservations until released. Oversized batches or exhausted shared reservations fail with resource exhaustion. A failure after stream headers have been sent can terminate the response with a partial result. Clients should treat a failed or interrupted stream as incomplete. Query delivery metrics track server-side stream completion and interruption independently from execution outcomes.
