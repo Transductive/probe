@@ -1,6 +1,6 @@
 # Probe
 
-Probe explores distributed data engineering through the lens of
+Probe explores inverting distributed data engineering through the lens of
 high-performance query executors operating on modern data lakes backed
 by object storage.
 
