@@ -12,7 +12,6 @@ use datafusion::{
     error::Result,
     physical_plan::{ExecutionPlan, displayable, metrics::MetricValue},
 };
-use iceberg_datafusion::physical_plan::IcebergTableScan;
 use serde::Serialize;
 
 use iceberg_scan::{IcebergScanProfile, ProfiledIcebergScan};
@@ -96,20 +95,12 @@ pub(super) fn instrument(
     plan: Arc<dyn ExecutionPlan>,
     catalog: &str,
     context: opentelemetry::Context,
-    storage: super::StorageIoConfig,
-    batch_size: usize,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     Ok(plan
         .transform_up(|plan| {
-            if plan.is::<IcebergTableScan>() {
-                Ok(Transformed::yes(Arc::new(ProfiledIcebergScan::new(
-                    plan,
-                    catalog,
-                    context.clone(),
-                    storage,
-                    batch_size,
-                ))
-                    as Arc<dyn ExecutionPlan>))
+            if let Some(scan) = ProfiledIcebergScan::try_new(plan.clone(), catalog, context.clone())
+            {
+                Ok(Transformed::yes(Arc::new(scan) as Arc<dyn ExecutionPlan>))
             } else if let Some(scan) = plan.downcast_ref::<super::iceberg_metadata::MetadataScan>()
             {
                 Ok(Transformed::yes(

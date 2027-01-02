@@ -91,7 +91,7 @@ pub struct AdmissionConfig {
 
 /// Native DataFusion spill configuration and shared disk admission policy.
 ///
-/// Native spill quotas are checked by DataFusion during execution. The pool
+/// Native spill quotas are checked by DataFusion before each spill write. The pool
 /// additionally stops admission at the configured threshold using measured
 /// spill usage and available filesystem space.
 pub struct SpillConfig {
@@ -299,7 +299,7 @@ impl Engine {
         self.context.read().unwrap().runtime_env()
     }
 
-    // DataFusion 54.2 can leave phantom usage after a spill quota error.
+    // A failed filesystem write can leave native spill accounting behind.
     // Only replace the disk manager when the engine has no running queries
     // and all files have been released. Preserve its memory pool and caches.
     fn recover_idle_spill(&self, budget: &SpillBudget) -> Result<()> {
@@ -2007,14 +2007,12 @@ async fn prepare_query(
     query_context: opentelemetry::Context,
 ) -> Result<PreparedQuery> {
     let catalog = request.catalog.clone();
-    let storage = catalogs.storage.config;
-    let batch_size = base.state().config().batch_size();
     let frame = plan_query(base, catalogs, engine_id, request).await?;
     let task_context = Arc::new(frame.task_ctx());
     let physical = frame.create_physical_plan().await?;
     let execution =
         super::query_tracing::SpanScope::new(&query_context, "probe.query.execution", []);
-    let plan = profile::instrument(physical, &catalog, execution.context(), storage, batch_size)?;
+    let plan = profile::instrument(physical, &catalog, execution.context())?;
     let profile = profile_store.start(plan.clone());
     let stream = {
         let _context = execution.context().attach();
@@ -2193,6 +2191,22 @@ impl QueryStream {
 mod resource_tests {
     use super::*;
 
+    fn write_spill_file(
+        engine: &Engine,
+        description: &str,
+        size: usize,
+    ) -> Arc<dyn datafusion::execution::SpillFile> {
+        let file = engine
+            .runtime_env()
+            .disk_manager
+            .create_tmp_file(description)
+            .unwrap();
+        let mut writer = file.open_writer().unwrap();
+        writer.write_all(&vec![0; size]).unwrap();
+        writer.finish().unwrap();
+        file
+    }
+
     #[tokio::test]
     async fn spill_limits_and_usage_are_aggregated_across_engines() {
         let pool = EnginePool::new(
@@ -2214,14 +2228,7 @@ mod resource_tests {
         .unwrap();
         let mut files = Vec::new();
         for engine in &pool.engines {
-            let mut file = engine
-                .runtime_env()
-                .disk_manager
-                .create_tmp_file("spill budget regression")
-                .unwrap();
-            std::fs::write(file.path(), vec![0; 2048]).unwrap();
-            file.update_disk_usage().unwrap();
-            files.push(file);
+            files.push(write_spill_file(engine, "spill budget regression", 2048));
         }
         let report = pool.status();
         assert!(
@@ -2277,16 +2284,8 @@ mod resource_tests {
         )
         .await
         .unwrap();
-        let create_file = |engine: &Engine| {
-            let mut file = engine
-                .runtime_env()
-                .disk_manager
-                .create_tmp_file("pool admission threshold")
-                .unwrap();
-            std::fs::write(file.path(), vec![0; 1024]).unwrap();
-            file.update_disk_usage().unwrap();
-            file
-        };
+        let create_file =
+            |engine: &Engine| write_spill_file(engine, "pool admission threshold", 1024);
         let first = create_file(&pool.engines[0]);
         let disk = pool.status().resources.unwrap().disk.unwrap();
         assert!(!disk.saturated);
@@ -2314,7 +2313,7 @@ mod resource_tests {
     }
 
     #[tokio::test]
-    async fn spill_quota_error_recovers_idle_engine_without_resetting_caches() {
+    async fn spill_quota_error_releases_engine_accounting_without_resetting_caches() {
         let pool = EnginePool::new(
             Uuid::new_v4(),
             1,
@@ -2335,12 +2334,18 @@ mod resource_tests {
         .unwrap();
         let engine = &pool.engines[0];
         let runtime = engine.runtime_env();
-        let mut file = runtime
+        let file = runtime
             .disk_manager
             .create_tmp_file("quota recovery")
             .unwrap();
-        std::fs::write(file.path(), vec![0; 8192]).unwrap();
-        assert!(file.update_disk_usage().is_err());
+        {
+            let mut writer = file.open_writer().unwrap();
+            assert!(writer.write_all(&[0; 8192]).is_err());
+        }
+        // DataFusion 56 reserves the spill bytes before writing and rolls back
+        // a quota rejection. The oversized write never reaches the file.
+        assert_eq!(file.size(), Some(0));
+        assert_eq!(runtime.disk_manager.spilling_progress().current_bytes, 0);
         drop(file);
         assert_eq!(
             runtime.disk_manager.spilling_progress().active_files_count,

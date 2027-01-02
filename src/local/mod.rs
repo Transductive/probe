@@ -22,6 +22,7 @@ mod engine;
 mod engine_config;
 mod engine_runtime;
 mod iceberg_metadata;
+mod iceberg_source;
 mod profile;
 mod query_cache;
 mod query_tracing;

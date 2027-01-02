@@ -37,7 +37,7 @@ def normalize(value):
         return normalize(value.asDict(recursive=True))
     if isinstance(value, dict):
         # Probe's JSON transport stringifies integral map keys and encodes binary as hex.
-        # Iceberg Rust 0.11 collapses omitted and empty file metric maps.
+        # The pinned Iceberg Rust revision collapses omitted and empty file metric maps.
         metrics = {"column_sizes", "value_counts", "null_value_counts", "nan_value_counts", "lower_bounds", "upper_bounds"}
         return {str(k): normalize(v) for k, v in value.items() if v is not None and not (k in metrics and v == {})}
     if isinstance(value, (list, tuple)):
