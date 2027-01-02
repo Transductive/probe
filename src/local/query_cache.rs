@@ -1,6 +1,6 @@
-//! Exact-query result cache. Completed Arrow IPC streams are immutable Foyer
-//! entries; the separately bounded deadline index governs their visibility.
-//! Readers retain their own reservation and can finish after an entry expires.
+//! Exact-query result cache. Each native Arrow IPC batch is an independent
+//! Foyer entry. Completed query manifests govern visibility and TTL; readers
+//! pull one entry at a time and never retain the entire encoded result.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -21,8 +21,8 @@ use arrow::{
 };
 use bytes::Bytes;
 use foyer::{
-    BlockEngineConfig, DeviceBuilder, FileDeviceBuilder, HybridCache, HybridCacheBuilder,
-    HybridCachePolicy, RecoverMode,
+    BlockEngineConfig, Compression, DeviceBuilder, FileDeviceBuilder, HybridCache,
+    HybridCacheBuilder, HybridCachePolicy, RecoverMode,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -41,9 +41,9 @@ pub struct QueryCacheConfig {
     pub disk_bytes: usize,
     /// Exclusive directory for this backend's disk cache file.
     pub directory: Option<PathBuf>,
-    /// Maximum encoded IPC size of one cacheable result.
+    /// Maximum encoded IPC size of an individual batch or schema entry.
     pub max_entry_bytes: usize,
-    /// Maximum number of live deadline-index entries.
+    /// Maximum number of live query manifests in the deadline index.
     pub max_entries: usize,
     /// Maximum client-requested TTL.
     pub max_ttl: Duration,
@@ -74,9 +74,65 @@ fn key(request: &QueryRequest) -> Key {
     hash.finalize().into()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Entry {
+// A unique execution ID and contiguous ordinal make a manifest constant-size.
+// Ordinal zero contains the schema, including for a zero-batch result.
+type BatchKey = (u128, u64);
+type BatchCache = HybridCache<BatchKey, Bytes>;
+
+struct BatchGroup {
+    cache: BatchCache,
     id: u128,
+    count: u64,
+    weight: usize,
+    capacity: usize,
+}
+
+impl BatchGroup {
+    fn new(cache: BatchCache, capacity: usize) -> Self {
+        Self {
+            cache,
+            id: Uuid::new_v4().as_u128(),
+            count: 0,
+            weight: 0,
+            capacity,
+        }
+    }
+
+    fn insert(&mut self, bytes: Bytes) -> bool {
+        // A group larger than the combined tiers cannot be complete. This
+        // also bounds the number of ordinals visited during cleanup or lookup.
+        let Some(weight) = self.weight.checked_add(entry_weight(&bytes)) else {
+            return false;
+        };
+        if weight > self.capacity {
+            return false;
+        }
+        self.cache.insert((self.id, self.count), bytes);
+        self.count += 1;
+        self.weight = weight;
+        true
+    }
+
+    fn complete(&self) -> bool {
+        (0..self.count).all(|ordinal| self.cache.contains(&(self.id, ordinal)))
+    }
+}
+
+impl Drop for BatchGroup {
+    fn drop(&mut self) {
+        for ordinal in 0..self.count {
+            self.cache.remove(&(self.id, ordinal));
+        }
+    }
+}
+
+fn entry_weight(bytes: &Bytes) -> usize {
+    bytes.len().saturating_add(64)
+}
+
+#[derive(Clone)]
+struct Entry {
+    group: Arc<BatchGroup>,
     expires: Instant,
 }
 
@@ -90,12 +146,12 @@ struct Deadlines {
 impl Deadlines {
     fn remove(&mut self, key: &Key) -> Option<Entry> {
         let entry = self.entries.remove(key)?;
-        self.order.remove(&(entry.expires, entry.id));
+        self.order.remove(&(entry.expires, entry.group.id));
         Some(entry)
     }
 
     fn insert(&mut self, key: Key, entry: Entry) {
-        self.order.insert((entry.expires, entry.id), key);
+        self.order.insert((entry.expires, entry.group.id), key);
         self.entries.insert(key, entry);
     }
 
@@ -143,7 +199,7 @@ struct Counters {
 }
 
 pub(super) struct QueryCache {
-    cache: HybridCache<u128, Bytes>,
+    cache: BatchCache,
     config: QueryCacheConfig,
     deadlines: Mutex<Deadlines>,
     counters: Counters,
@@ -159,7 +215,7 @@ pub(super) struct CacheTicket {
 }
 
 pub(super) enum Lookup {
-    Hit(StreamReader<Cursor<Bytes>>),
+    Hit(CacheReplay),
     Miss(CacheTicket),
     Bypass,
 }
@@ -193,8 +249,9 @@ impl QueryCache {
             .with_flush_on_close(false)
             .memory(config.memory_bytes)
             .with_shards(1)
-            .with_weighter(|_: &u128, bytes: &Bytes| bytes.len().saturating_add(64))
+            .with_weighter(|_: &BatchKey, bytes: &Bytes| entry_weight(bytes))
             .storage()
+            .with_compression(Compression::None)
             .with_recover_mode(RecoverMode::None);
         let cache = if config.disk_bytes > 0 {
             // The block includes the serialized entry and Foyer's framing/index.
@@ -268,7 +325,7 @@ impl QueryCache {
     }
 
     pub async fn lookup(
-        &self,
+        self: &Arc<Self>,
         request: &QueryRequest,
         budget: &Arc<ResultBudget>,
     ) -> Result<Lookup, ServiceError> {
@@ -286,50 +343,93 @@ impl QueryCache {
                     generation: deadlines.generation,
                     ttl,
                 },
-                deadlines.entries.get(&key).copied(),
+                deadlines.entries.get(&key).cloned(),
             )
         };
         if let Some(entry) = entry.filter(|entry| entry.expires > Instant::now()) {
-            match self.cache.get(&entry.id).await {
-                Ok(Some(value)) => {
-                    // Hold a reservation for retained IPC bytes even if Foyer evicts
-                    // this entry while a cursor/stream is replaying it.
-                    if let Ok(reservation) = budget.reserve(value.value().len()) {
-                        let bytes = hold_bytes(value.value().clone(), Arc::new(reservation));
-                        if let Ok(reader) = StreamReader::try_new(Cursor::new(bytes), None) {
-                            let deadlines = self.deadlines.lock().unwrap();
-                            if deadlines.generation == ticket.generation
-                                && deadlines.entries.get(&key) == Some(&entry)
-                                && entry.expires > Instant::now()
-                            {
-                                self.event(&self.counters.hits, "hit");
-                                return Ok(Lookup::Hit(reader));
-                            }
-                        } else {
-                            self.discard(key, entry);
+            match self.bytes((entry.group.id, 0), budget).await {
+                Ok(Some(bytes)) => {
+                    // Verify every ordinal after the schema load, which may
+                    // itself promote an entry and trigger another eviction.
+                    // Only inspect the index; do not prefetch the result.
+                    let group = entry.group.clone();
+                    let schema = tokio::task::spawn_blocking(move || {
+                        let reader = StreamReader::try_new(Cursor::new(bytes), None).ok()?;
+                        group.complete().then(|| reader.schema())
+                    })
+                    .await;
+                    if let Ok(Some(schema)) = schema {
+                        let deadlines = self.deadlines.lock().unwrap();
+                        if deadlines.generation == ticket.generation
+                            && deadlines
+                                .entries
+                                .get(&key)
+                                .is_some_and(|current| current.group.id == entry.group.id)
+                            && entry.expires > Instant::now()
+                        {
+                            self.event(&self.counters.hits, "hit");
+                            return Ok(Lookup::Hit(CacheReplay {
+                                cache: self.clone(),
+                                key,
+                                group: entry.group,
+                                schema,
+                                next: 1,
+                                budget: budget.clone(),
+                            }));
                         }
+                    } else {
+                        self.discard(key, entry.group.id);
                     }
                 }
-                Ok(None) | Err(_) => self.discard(key, entry),
+                Ok(None) => self.discard(key, entry.group.id),
+                Err(_) => {} // Temporary result-budget pressure is not eviction.
             }
         }
         self.event(&self.counters.misses, "miss");
         Ok(Lookup::Miss(ticket))
     }
 
-    fn discard(&self, key: Key, entry: Entry) {
-        let mut deadlines = self.deadlines.lock().unwrap();
-        if deadlines.entries.get(&key) == Some(&entry) {
-            deadlines.remove(&key);
-            self.cache.remove(&entry.id);
+    async fn bytes(
+        &self,
+        key: BatchKey,
+        budget: &Arc<ResultBudget>,
+    ) -> Result<Option<Bytes>, ServiceError> {
+        let Ok(Some(value)) = self.cache.get(&key).await else {
+            return Ok(None);
+        };
+        let reservation = budget.reserve(value.value().len())?;
+        Ok(Some(hold_bytes(
+            value.value().clone(),
+            Arc::new(reservation),
+        )))
+    }
+
+    fn discard(&self, key: Key, id: u128) {
+        let removed = {
+            let mut deadlines = self.deadlines.lock().unwrap();
+            if deadlines
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.group.id == id)
+            {
+                deadlines.remove(&key)
+            } else {
+                None
+            }
+        };
+        if removed.is_some() {
             self.event(&self.counters.evicted, "evicted");
         }
     }
 
     pub fn reap(&self) {
-        let mut deadlines = self.deadlines.lock().unwrap();
-        for entry in deadlines.expired(Instant::now()) {
-            self.cache.remove(&entry.id);
+        let expired: Vec<_> = self
+            .deadlines
+            .lock()
+            .unwrap()
+            .expired(Instant::now())
+            .collect();
+        for _entry in expired {
             self.event(&self.counters.expired, "expired");
         }
     }
@@ -337,21 +437,28 @@ impl QueryCache {
     // Namespace changes may affect cross-catalog SQL as well as queries using
     // the changed catalog as their default namespace.
     pub fn invalidate(&self) {
-        let mut deadlines = self.deadlines.lock().unwrap();
-        deadlines.generation = deadlines.generation.wrapping_add(1);
-        while let Some(entry) = deadlines.pop_first() {
-            self.cache.remove(&entry.id);
-        }
+        let entries = {
+            let mut deadlines = self.deadlines.lock().unwrap();
+            deadlines.generation = deadlines.generation.wrapping_add(1);
+            deadlines.order.clear();
+            std::mem::take(&mut deadlines.entries)
+        };
+        drop(entries);
     }
 
-    fn publish(&self, ticket: CacheTicket, bytes: Bytes) {
+    fn publish(&self, ticket: CacheTicket, group: BatchGroup) {
         let Some(ttl) = ticket.ttl else {
             return;
         };
+        if !group.complete() {
+            self.event(&self.counters.skipped, "skipped");
+            return;
+        }
         let now = Instant::now();
         let Some(expires) = now.checked_add(ttl) else {
             return;
         };
+        let mut removed = Vec::new();
         let mut deadlines = self.deadlines.lock().unwrap();
         if ticket.generation != deadlines.generation {
             return;
@@ -364,35 +471,45 @@ impl QueryCache {
             return; // Another successful execution already populated this exact key.
         }
         if let Some(entry) = deadlines.remove(&ticket.key) {
-            self.cache.remove(&entry.id);
+            removed.push(entry);
             self.event(&self.counters.expired, "expired");
         }
         for entry in deadlines.expired(now) {
-            self.cache.remove(&entry.id);
+            removed.push(entry);
             self.event(&self.counters.expired, "expired");
         }
         if deadlines.entries.len() >= self.config.max_entries
             && let Some(entry) = deadlines.pop_first()
         {
-            self.cache.remove(&entry.id);
+            removed.push(entry);
             self.event(&self.counters.evicted, "evicted");
         }
         let entry = Entry {
-            id: Uuid::new_v4().as_u128(),
+            group: Arc::new(group),
             expires,
         };
-        self.cache.insert(entry.id, bytes);
         deadlines.insert(ticket.key, entry);
         self.event(&self.counters.inserted, "inserted");
     }
 
     pub fn snapshot(&self) -> serde_json::Value {
         let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let (manifests, batches) = {
+            let deadlines = self.deadlines.lock().unwrap();
+            (
+                deadlines.entries.len(),
+                deadlines
+                    .entries
+                    .values()
+                    .map(|entry| entry.group.count - 1)
+                    .sum::<u64>(),
+            )
+        };
         serde_json::json!({
             "enabled": true, "memory_bytes": self.cache.memory().usage(), "memory_limit_bytes": self.config.memory_bytes,
             "disk_limit_bytes": self.config.disk_bytes, "disk_read_bytes": self.cache.statistics().disk_read_bytes(),
             "disk_write_bytes": self.cache.statistics().disk_write_bytes(), "max_entry_bytes": self.config.max_entry_bytes,
-            "tracked_entries": self.deadlines.lock().unwrap().entries.len(), "max_entries": self.config.max_entries,
+            "tracked_entries": manifests, "tracked_batches": batches, "max_entries": self.config.max_entries,
             "max_ttl_seconds": self.config.max_ttl.as_secs(), "hits": read(&self.counters.hits),
             "misses": read(&self.counters.misses), "bypasses": read(&self.counters.bypasses),
             "inserted": read(&self.counters.inserted), "expired": read(&self.counters.expired),
@@ -401,13 +518,15 @@ impl QueryCache {
     }
 }
 
-/// A best-effort, byte-bounded capture attached to the original batch iterator.
-/// Only normal exhaustion publishes the complete IPC stream; dropping a partial
-/// capture, including on cancellation or a query error, never exposes a result.
+/// A best-effort capture attached to the original batch iterator. Each write
+/// encodes and inserts one IPC stream, then releases its encoder reservation.
+/// Only normal exhaustion publishes the manifest, and abandoned groups delete
+/// their private entries when the capture is dropped.
 pub(super) struct CacheCapture {
     cache: Arc<QueryCache>,
     ticket: CacheTicket,
-    writer: StreamWriter<BudgetedWriter>,
+    group: BatchGroup,
+    budget: Arc<ResultBudget>,
 }
 
 impl CacheCapture {
@@ -418,24 +537,27 @@ impl CacheCapture {
         budget: Arc<ResultBudget>,
     ) -> Option<Self> {
         ticket.ttl?;
-        match StreamWriter::try_new(
-            BudgetedWriter::with_limit(budget, cache.config.max_entry_bytes),
-            schema,
-        ) {
-            Ok(writer) => Some(Self {
-                cache,
-                ticket,
-                writer,
-            }),
-            Err(_) => {
-                cache.event(&cache.counters.skipped, "skipped");
-                None
-            }
+        let capacity = cache
+            .config
+            .memory_bytes
+            .saturating_add(cache.config.disk_bytes);
+        let mut capture = Self {
+            group: BatchGroup::new(cache.cache.clone(), capacity),
+            cache,
+            ticket,
+            budget,
+        };
+        if capture.insert(schema, None).is_err() {
+            capture
+                .cache
+                .event(&capture.cache.counters.skipped, "skipped");
+            return None;
         }
+        Some(capture)
     }
 
     pub fn write(mut self, batch: &RecordBatch) -> Option<Self> {
-        if self.writer.write(batch).is_ok() {
+        if self.insert(&batch.schema(), Some(batch)).is_ok() {
             Some(self)
         } else {
             self.cache.event(&self.cache.counters.skipped, "skipped");
@@ -444,13 +566,87 @@ impl CacheCapture {
     }
 
     pub fn finish(self) {
-        match self.writer.into_inner() {
-            Ok(mut writer) => {
-                let (bytes, _reservation) = writer.take_parts();
-                self.cache.publish(self.ticket, Bytes::from(bytes));
-            }
-            Err(_) => self.cache.event(&self.cache.counters.skipped, "skipped"),
+        self.cache.publish(self.ticket, self.group);
+    }
+
+    fn insert(&mut self, schema: &SchemaRef, batch: Option<&RecordBatch>) -> Result<()> {
+        // A standalone IPC stream carries any batch-specific dictionaries. The
+        // default Arrow IPC options write native, uncompressed buffers.
+        let mut writer = StreamWriter::try_new(
+            BudgetedWriter::with_limit(self.budget.clone(), self.cache.config.max_entry_bytes),
+            schema,
+        )?;
+        if let Some(batch) = batch {
+            writer.write(batch)?;
         }
+        let mut writer = writer.into_inner()?;
+        let (bytes, _reservation) = writer.take_parts();
+        ensure!(
+            self.group.insert(Bytes::from(bytes)),
+            "cached result exceeds available cache capacity"
+        );
+        Ok(())
+    }
+}
+
+/// A cursor retains the manifest across TTL expiry or catalog invalidation.
+/// Foyer remains free to evict individual payloads during delivery. Such a
+/// loss ends the replay with an explicit error and invalidates its manifest;
+/// a later request can execute afresh without mixing result generations.
+pub(super) struct CacheReplay {
+    cache: Arc<QueryCache>,
+    key: Key,
+    group: Arc<BatchGroup>,
+    schema: SchemaRef,
+    next: u64,
+    budget: Arc<ResultBudget>,
+}
+
+impl CacheReplay {
+    pub fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    pub async fn next(&mut self) -> Option<Result<RecordBatch>> {
+        if self.next == self.group.count {
+            return None;
+        }
+        let bytes = match self
+            .cache
+            .bytes((self.group.id, self.next), &self.budget)
+            .await
+        {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Some(Err(self.lost_batch())),
+            Err(error) => return Some(Err(error.into())),
+        };
+        let decoded = tokio::task::spawn_blocking(move || -> Result<RecordBatch> {
+            let mut reader = StreamReader::try_new(Cursor::new(bytes), None)?;
+            let batch = reader.next().context("missing cached IPC batch")??;
+            ensure!(
+                reader.next().is_none(),
+                "unexpected additional cached IPC batch"
+            );
+            Ok(batch)
+        })
+        .await;
+        match decoded {
+            Ok(Ok(batch)) if batch.schema() == self.schema => {
+                self.next += 1;
+                Some(Ok(batch))
+            }
+            _ => Some(Err(self.lost_batch())),
+        }
+    }
+
+    fn lost_batch(&mut self) -> anyhow::Error {
+        self.cache.discard(self.key, self.group.id);
+        self.next = self.group.count;
+        ServiceError::new(
+            ErrorKind::Unavailable,
+            "cached result batch was evicted or unreadable; retry the query",
+        )
+        .into()
     }
 }
 
@@ -463,7 +659,7 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn disk_spill_replays_complete_ipc_and_respects_capacity() {
+    async fn disk_spill_replays_ordered_batches_larger_than_memory() {
         let directory = std::env::temp_dir().join(format!("probe-foyer-test-{}", Uuid::new_v4()));
         let limits = QueryCacheConfig {
             memory_bytes: 96 * 1024,
@@ -476,58 +672,42 @@ mod tests {
         let budget = ResultBudget::new(Default::default()).unwrap();
         let cache = QueryCache::new(limits, &budget).await.unwrap().unwrap();
         let schema = Arc::new(Schema::new(vec![Field::new("data", DataType::Utf8, false)]));
-        let payload = "x".repeat(16 * 1024);
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(StringArray::from(vec![payload.as_str()]))],
-        )
-        .unwrap();
-        let mut queries = Vec::new();
-        for index in 0..12 {
-            let request = QueryRequest {
-                catalog: "local".into(),
-                database: "public".into(),
-                sql: format!("SELECT {index}"),
-                cache: QueryCacheOptions {
-                    ttl_seconds: Some(60),
-                    bypass: false,
-                },
-            };
-            let Lookup::Miss(ticket) = cache.lookup(&request, &budget).await.unwrap() else {
-                panic!("unique key must miss")
-            };
-            CacheCapture::new(cache.clone(), ticket, &schema, budget.clone())
-                .unwrap()
-                .write(&batch)
-                .unwrap()
-                .finish();
-            cache.cache.storage().wait().await;
-            queries.push(request);
+        let request = request();
+        let Lookup::Miss(ticket) = cache.lookup(&request, &budget).await.unwrap() else {
+            panic!("unique key must miss")
+        };
+        let mut capture =
+            CacheCapture::new(cache.clone(), ticket, &schema, budget.clone()).unwrap();
+        let mut expected = Vec::new();
+        for index in 0..8 {
+            let payload = format!("{index}:{}", "x".repeat(16 * 1024));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(StringArray::from(vec![payload.as_str()]))],
+            )
+            .unwrap();
+            capture = capture.write(&batch).unwrap();
+            expected.push(batch);
+            assert_eq!(
+                budget.used(),
+                0,
+                "capture must release its encoder buffer after each insertion"
+            );
         }
+        assert!(capture.group.weight > cache.config.memory_bytes);
+        assert!(capture.group.weight > cache.config.max_entry_bytes);
+        assert!(cache.deadlines.lock().unwrap().entries.is_empty());
+        capture.finish();
+        cache.cache.storage().wait().await;
         assert!(cache.cache.statistics().disk_write_bytes() > 0);
-        let mut replayed = false;
-        for request in &queries {
-            let entry = cache
-                .deadlines
-                .lock()
-                .unwrap()
-                .entries
-                .get(&key(request))
-                .copied()
-                .unwrap();
-            if cache.cache.memory().get(&entry.id).is_none()
-                && let Lookup::Hit(mut reader) = cache.lookup(request, &budget).await.unwrap()
-            {
-                assert_eq!(reader.next().unwrap().unwrap(), batch);
-                assert!(reader.next().is_none());
-                replayed = true;
-                break;
-            }
+        let Lookup::Hit(mut reader) = cache.lookup(&request, &budget).await.unwrap() else {
+            panic!("complete result should replay across both tiers")
+        };
+        for expected in expected {
+            assert_eq!(reader.next().await.unwrap().unwrap(), expected);
+            assert_eq!(budget.used(), 0);
         }
-        assert!(
-            replayed,
-            "a spilled result should be found and decoded from disk"
-        );
+        assert!(reader.next().await.is_none());
         assert!(cache.cache.statistics().disk_read_bytes() > 0);
         assert!(
             std::fs::metadata(directory.join("query-results.foyer"))
@@ -535,23 +715,116 @@ mod tests {
                 .len()
                 <= disk_limit as u64
         );
+        drop(reader);
+        cache.invalidate();
         cache.cache.close().await.unwrap();
         drop(cache);
         std::fs::remove_file(directory.join("query-results.foyer")).unwrap();
         std::fs::remove_dir(directory).unwrap();
     }
 
-    #[test]
-    fn deadline_iterator_drains_only_the_due_prefix() {
+    fn request() -> QueryRequest {
+        QueryRequest {
+            catalog: "local".into(),
+            database: "public".into(),
+            sql: "SELECT data FROM example".into(),
+            cache: QueryCacheOptions {
+                ttl_seconds: Some(60),
+                bypass: false,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_batches_invalidate_manifest_and_abandoned_capture_is_removed() {
+        let budget = ResultBudget::new(Default::default()).unwrap();
+        let cache = QueryCache::new(Default::default(), &budget)
+            .await
+            .unwrap()
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("data", DataType::Utf8, false)]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec!["a"]))])
+                .unwrap();
+        let request = request();
+        let Lookup::Miss(ticket) = cache.lookup(&request, &budget).await.unwrap() else {
+            panic!("expected miss")
+        };
+        let capture = CacheCapture::new(cache.clone(), ticket, &schema, budget.clone())
+            .unwrap()
+            .write(&batch)
+            .unwrap();
+        let abandoned_id = capture.group.id;
+        assert!(cache.cache.contains(&(abandoned_id, 1)));
+        drop(capture);
+        assert!(!cache.cache.contains(&(abandoned_id, 0)));
+        assert!(!cache.cache.contains(&(abandoned_id, 1)));
+
+        let capture = CacheCapture::new(cache.clone(), ticket, &schema, budget.clone())
+            .unwrap()
+            .write(&batch)
+            .unwrap()
+            .write(&batch)
+            .unwrap();
+        let id = capture.group.id;
+        capture.finish();
+        cache.cache.remove(&(id, 2));
+        assert!(matches!(
+            cache.lookup(&request, &budget).await.unwrap(),
+            Lookup::Miss(_)
+        ));
+        assert!(!cache.cache.contains(&(id, 1)));
+
+        let capture = CacheCapture::new(cache.clone(), ticket, &schema, budget.clone())
+            .unwrap()
+            .write(&batch)
+            .unwrap()
+            .write(&batch)
+            .unwrap();
+        let id = capture.group.id;
+        capture.finish();
+        let Lookup::Hit(mut replay) = cache.lookup(&request, &budget).await.unwrap() else {
+            panic!("expected hit")
+        };
+        assert_eq!(replay.next().await.unwrap().unwrap(), batch);
+        cache.cache.remove(&(id, 2));
+        let error = replay.next().await.unwrap().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ServiceError>().unwrap().kind,
+            ErrorKind::Unavailable
+        );
+        assert!(matches!(
+            cache.lookup(&request, &budget).await.unwrap(),
+            Lookup::Miss(_)
+        ));
+        drop(replay);
+        assert!(!cache.cache.contains(&(id, 1)));
+    }
+
+    #[tokio::test]
+    async fn deadline_iterator_drains_only_the_due_prefix() {
         let now = Instant::now();
+        let budget = ResultBudget::new(Default::default()).unwrap();
+        let cache = QueryCache::new(Default::default(), &budget)
+            .await
+            .unwrap()
+            .unwrap();
         let mut deadlines = Deadlines::default();
         for (id, expires) in [(1, now), (2, now + Duration::from_secs(20)), (3, now)] {
-            deadlines.insert([id as u8; 32], Entry { id, expires });
+            let mut group = BatchGroup::new(cache.cache.clone(), 1);
+            group.id = id;
+            deadlines.insert(
+                [id as u8; 32],
+                Entry {
+                    group: Arc::new(group),
+                    expires,
+                },
+            );
         }
         assert_eq!(
             deadlines
                 .expired(now)
-                .map(|entry| entry.id)
+                .map(|entry| entry.group.id)
                 .collect::<Vec<_>>(),
             vec![1, 3]
         );

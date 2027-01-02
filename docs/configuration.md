@@ -100,11 +100,11 @@ for the `PROBE_MONITOR_*` settings.
 | `PROBE_QUERY_CACHE_MEMORY_BYTES` | `67108864` | Foyer memory tier capacity. Zero disables query-result caching |
 | `PROBE_QUERY_CACHE_DISK_BYTES` | `0` | Foyer disk tier capacity. Zero uses memory only |
 | `PROBE_QUERY_CACHE_DIR` | unset (Compose uses `/var/lib/probe/query-cache`) | Exclusive writable directory per backend, required when disk caching is enabled |
-| `PROBE_QUERY_CACHE_MAX_ENTRY_BYTES` | `8388608` | Maximum complete Arrow IPC result size |
-| `PROBE_QUERY_CACHE_MAX_ENTRIES` | `4096` | Maximum entries in the TTL index |
+| `PROBE_QUERY_CACHE_MAX_ENTRY_BYTES` | `8388608` | Maximum encoded size of an individual Arrow IPC batch or schema entry |
+| `PROBE_QUERY_CACHE_MAX_ENTRIES` | `4096` | Maximum completed query manifests in the TTL index |
 | `PROBE_QUERY_CACHE_MAX_TTL_SECONDS` | `3600` | Maximum TTL a client may request |
 
-Foyer's disk tier uses a dedicated cache file and reuses bounded storage blocks. Entries are considered expired on backend restart. Cache capacity is separate from DataFusion spill capacity and the shared result budget, which also bounds in-progress cache captures and retained replay bytes. The disk capacity must fit at least three blocks sized for the maximum cacheable entry.
+Foyer's disk tier uses a dedicated cache file and reuses bounded storage blocks. Each batch is stored as uncompressed native Arrow IPC bytes. A query may span any number of batches that fit the configured combined tiers and Foyer's eviction policy. The effective per-batch entry ceiling is also constrained by the memory tier and encoded-result limit. Entries are considered expired on backend restart. Cache capacity is separate from DataFusion spill capacity and the shared result budget, which also bounds each batch's encoding and replay workspace. The disk capacity must fit at least three blocks sized for the maximum cacheable entry.
 
 ## Requests and Subscriptions
 

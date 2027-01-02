@@ -6,7 +6,6 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    io::Cursor,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -15,8 +14,7 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use arrow::{datatypes::SchemaRef, ipc::reader::StreamReader, record_batch::RecordBatch};
-use bytes::Bytes;
+use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -24,13 +22,13 @@ use uuid::Uuid;
 use crate::{
     contract::{DeliveryChannel, ErrorKind, PreviewEncoding, QueryIdentity, ServiceError},
     encoding::measure_json,
-    limits::{Reservation, ResultBudget},
+    limits::{Reservation, ResultBudget, batch_memory_size},
 };
 
 use super::{
     activity::{DeliveryTrace, QueryStatus, QueryTrace},
     engine::{QueryStopped, QueryStream},
-    query_cache::CacheCapture,
+    query_cache::{CacheCapture, CacheReplay},
 };
 
 /// Original consumer-side iterator plus its retained preview prefix.
@@ -48,11 +46,7 @@ pub struct Batches {
 }
 
 type CaptureTask = JoinHandle<(Option<CacheCapture>, RecordBatch, BatchReservation)>;
-type CachedReader = StreamReader<Cursor<Bytes>>;
-type ReplayTask = JoinHandle<(
-    CachedReader,
-    Option<Result<RecordBatch, arrow::error::ArrowError>>,
-)>;
+type ReplayTask = JoinHandle<(CacheReplay, Option<Result<RecordBatch>>)>;
 
 struct BatchReservation {
     _reservation: Reservation,
@@ -76,7 +70,7 @@ enum ResultStream {
 }
 
 struct CachedStream {
-    reader: Option<CachedReader>,
+    reader: Option<CacheReplay>,
     pending: Option<ReplayTask>,
     trace: QueryTrace,
     delivery: DeliveryTrace,
@@ -103,8 +97,8 @@ impl CachedStream {
         }
         if self.pending.is_none() {
             let mut reader = self.reader.take()?;
-            self.pending = Some(tokio::task::spawn_blocking(move || {
-                let batch = reader.next();
+            self.pending = Some(tokio::spawn(async move {
+                let batch = reader.next().await;
                 (reader, batch)
             }));
         }
@@ -130,7 +124,7 @@ impl CachedStream {
             }
             Ok((_, Some(Err(error)))) => {
                 self.trace.finish(QueryStatus::Failed);
-                Some(Err(error.into()))
+                Some(Err(error))
             }
             Err(error) => {
                 self.trace.finish(QueryStatus::Failed);
@@ -200,7 +194,7 @@ impl Batches {
     }
 
     pub fn cached(
-        reader: StreamReader<Cursor<Bytes>>,
+        reader: CacheReplay,
         trace: QueryTrace,
         backend_uuid: Uuid,
         shutdown: CancellationToken,
@@ -364,7 +358,7 @@ impl Batches {
     }
 
     fn reserve(&self, batch: &RecordBatch) -> Result<BatchReservation> {
-        let bytes = batch.get_array_memory_size();
+        let bytes = batch_memory_size(batch);
         let reservation = self.budget.reserve_batch(bytes)?;
         let counter = match &self.stream {
             ResultStream::Live(stream) => Some(stream.buffered_result_bytes.clone()),
@@ -391,7 +385,7 @@ impl Batches {
         while let Some(batch) = self.pull().await {
             let (batch, reservation) = batch?;
             rows = rows.saturating_add(batch.num_rows());
-            let batch_bytes = batch.get_array_memory_size();
+            let batch_bytes = batch_memory_size(&batch);
             bytes = bytes.saturating_add(batch_bytes);
             if bytes > self.budget.limits.cursor_bytes {
                 return Err(ServiceError::new(

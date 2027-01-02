@@ -26,7 +26,8 @@ use crate::contract::{
 use crate::{
     encoding::fit_ipc_chunk,
     limits::{
-        EncodedLimitExceeded, Reservation, ResultBudget, ResultLimits, hold_bytes, is_encoded_limit,
+        EncodedLimitExceeded, Reservation, ResultBudget, ResultLimits, batch_memory_size,
+        hold_bytes, is_encoded_limit,
     },
 };
 
@@ -350,7 +351,7 @@ impl FlightService for Flight {
             drop(schema_guard);
             while let Some(batch) = batches.source.next().await {
                 let batch = batch.map_err(query_error)?;
-                let size = batch.get_array_memory_size();
+                let size = batch_memory_size(&batch);
                 let _batch = budget.reserve_batch(size).map_err(query_error)?;
                 let target = budget.limits.encoded_bytes.min(2 * 1024 * 1024);
                 let chunks = size.div_ceil(target).max(1);

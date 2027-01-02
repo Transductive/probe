@@ -44,6 +44,7 @@ use crate::contract::{
     QueryIdentity, QueryRequest, QuerySchema,
 };
 pub use crate::contract::{Policy, SaturationPolicy};
+use crate::limits::batch_memory_size;
 
 use super::{
     activity::{
@@ -1968,7 +1969,7 @@ impl Lease {
         let rows = batch.num_rows() as u64;
         self.metrics.rows.add(rows, &self.attributes);
         self.metrics.batches.add(1, &self.attributes);
-        let bytes = batch.get_array_memory_size() as u64;
+        let bytes = batch_memory_size(batch) as u64;
         self.metrics.bytes.add(bytes, &self.attributes);
         self.metrics.workload.bytes(bytes);
         self.bytes += bytes;

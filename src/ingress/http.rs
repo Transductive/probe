@@ -28,7 +28,7 @@ use crate::{
         QueryRequest,
     },
     encoding::{arrow_chunk, fit_chunk, fit_ipc_chunk, ndjson},
-    limits::{BudgetedWriter, ResultBudget},
+    limits::{BudgetedWriter, ResultBudget, batch_memory_size},
 };
 
 use super::{
@@ -321,7 +321,7 @@ fn stream_response(
                 while offset < batch.num_rows() {
                     let source = batch.clone();
                     let encoding_budget = budget.clone();
-                    let workspace = budget.reserve_batch(batch.get_array_memory_size()).map_err(std::io::Error::other)?;
+                    let workspace = budget.reserve_batch(batch_memory_size(&batch)).map_err(std::io::Error::other)?;
                     let (data, rows) = tokio::task::spawn_blocking(move || {
                         let _workspace = workspace;
                         fit_ipc_chunk(&source, offset, preferred, &encoding_budget, |slice| arrow_chunk(slice, encoding_budget.clone()))
@@ -357,7 +357,7 @@ fn stream_response(
                 let mut preferred = batch.num_rows();
                 while offset < batch.num_rows() {
                     let source = batch.clone();
-                    let workspace = budget.reserve_batch(batch.get_array_memory_size()).map_err(std::io::Error::other)?;
+                    let workspace = budget.reserve_batch(batch_memory_size(&batch)).map_err(std::io::Error::other)?;
                     let encoding_budget = budget.clone();
                     let (data, rows) = tokio::task::spawn_blocking(move || {
                         let _workspace = workspace;

@@ -379,6 +379,7 @@ function PoolResources({ snapshot }: { snapshot: AdminSnapshot }) {
             <ResourceReading label="Query Cache Memory" value={`${resourceBytes(snapshot.query_cache.memory_bytes)} / ${resourceLimit(snapshot.query_cache.memory_limit_bytes)}`} />
             <ResourceReading label="Query Cache Disk Limit" value={snapshot.query_cache.disk_limit_bytes ? resourceLimit(snapshot.query_cache.disk_limit_bytes) : "Disabled"} />
             <ResourceReading label="Query Cache Hits / Misses" value={`${format.format(snapshot.query_cache.hits)} / ${format.format(snapshot.query_cache.misses)}`} />
+            <ResourceReading label="Cached Queries / Batches" value={`${format.format(snapshot.query_cache.tracked_entries)} / ${format.format(snapshot.query_cache.tracked_batches ?? 0)}`} />
           </>}
         </dl>
         <div className="resource-note" title="Rust heap reports live allocator requests. RSS, mapped pages and the OS file cache are measured using different accounting; exact off-heap bytes are unavailable.">Shared Heap &amp; Off-Heap Views · Overlapping Measurements</div>
