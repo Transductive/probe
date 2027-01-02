@@ -2,6 +2,11 @@
 //!
 //! Metadata scans share the query worker, runtime memory pool, and storage adapter
 //! with data scans. They use Iceberg's manifest readers, never a Parquet reader.
+//!
+//! Upstream metadata-table support is tracked in
+//! [Iceberg Rust #823](https://github.com/apache/iceberg-rust/issues/823).
+//! Revisit this provider as compatible releases expose the required tables and
+//! incremental metadata scans, preserving Probe's memory and cancellation controls.
 
 mod batch;
 mod names;
