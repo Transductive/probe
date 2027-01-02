@@ -29,7 +29,7 @@ use iceberg_catalog_rest::RestCatalogBuilder;
 use iceberg_datafusion::IcebergStaticTableProvider;
 use tokio::{
     runtime::Handle,
-    sync::{Mutex, OwnedSemaphorePermit, Semaphore, TryAcquireError},
+    sync::{Mutex, OnceCell, OwnedSemaphorePermit, Semaphore, TryAcquireError},
 };
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
@@ -702,7 +702,7 @@ impl CatalogClients {
                 tables,
                 loaded: RwLock::new(BTreeMap::new()),
                 metadata_relations,
-                source_tables: Mutex::new(BTreeMap::new()),
+                source_tables: RwLock::new(BTreeMap::new()),
             })
         };
         provider.register_schema(database, schema)?;
@@ -717,7 +717,49 @@ struct IcebergSchema {
     tables: Vec<String>,
     loaded: RwLock<BTreeMap<String, Arc<dyn TableProvider>>>,
     metadata_relations: BTreeMap<String, Relation>,
-    source_tables: Mutex<BTreeMap<String, iceberg::table::Table>>,
+    source_tables: RwLock<BTreeMap<String, Arc<PinnedSourceTable>>>,
+}
+
+type PinnedSourceTable = OnceCell<Option<iceberg::table::Table>>;
+
+impl IcebergSchema {
+    /// Pin a base table once per request, including across metadata/data joins.
+    /// Independent table loads can proceed through the catalog's existing concurrency gates.
+    async fn source_table(
+        &self,
+        name: &str,
+    ) -> Result<Option<iceberg::table::Table>, DataFusionError> {
+        let pinned = {
+            let mut sources = self.source_tables.write().unwrap();
+            sources.entry(name.to_owned()).or_default().clone()
+        };
+        let table = pinned
+            .get_or_try_init(|| async {
+                let identifier = TableIdent::new(self.namespace.clone(), name.to_owned());
+                match self
+                    .catalog
+                    .call("load_table", self.catalog.inner.load_table(&identifier))
+                    .await
+                {
+                    Ok(table) => Ok(Some(table)),
+                    Err(error)
+                        if error.downcast_ref::<iceberg::Error>().is_some_and(|error| {
+                            error.kind() == IcebergErrorKind::TableNotFound
+                        }) =>
+                    {
+                        Ok(None)
+                    }
+                    Err(error) => Err(DataFusionError::External(
+                        match error.downcast::<ServiceError>() {
+                            Ok(error) => Box::new(error),
+                            Err(error) => error.into_boxed_dyn_error(),
+                        },
+                    )),
+                }
+            })
+            .await?;
+        Ok(table.clone())
+    }
 }
 
 #[async_trait]
@@ -751,37 +793,9 @@ impl SchemaProvider for IcebergSchema {
         }
         let relation = self.metadata_relations.get(name);
         let source = relation.map_or(name, Relation::table);
-        let mut sources = self.source_tables.lock().await;
-        let identifier = TableIdent::new(self.namespace.clone(), source.to_owned());
-        let table = if let Some(table) = sources.get(source) {
-            table.clone()
-        } else {
-            let table = match self
-                .catalog
-                .call("load_table", self.catalog.inner.load_table(&identifier))
-                .await
-            {
-                Ok(table) => table,
-                Err(error)
-                    if error
-                        .downcast_ref::<iceberg::Error>()
-                        .is_some_and(|error| error.kind() == IcebergErrorKind::TableNotFound) =>
-                {
-                    return Ok(None);
-                }
-                Err(error) => {
-                    return Err(DataFusionError::External(
-                        match error.downcast::<ServiceError>() {
-                            Ok(error) => Box::new(error),
-                            Err(error) => error.into_boxed_dyn_error(),
-                        },
-                    ));
-                }
-            };
-            sources.insert(source.to_owned(), table.clone());
-            table
+        let Some(table) = self.source_table(source).await? else {
+            return Ok(None);
         };
-        drop(sources);
         let provider: Arc<dyn TableProvider> = if let Some(relation) = relation {
             Arc::new(MetadataProvider::new(table, relation)?)
         } else {

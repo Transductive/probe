@@ -1,7 +1,7 @@
 //! Arrow representations of Iceberg file statistics and partition fields.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -10,7 +10,7 @@ use datafusion::{
         array::{
             BinaryBuilder, Int32Builder, Int64Builder, MapBuilder, StringBuilder, StructArray,
         },
-        datatypes::{DataType, Field, Fields},
+        datatypes::{DataType, Field, Fields, TimeUnit},
     },
     common::{DataFusionError, Result, ScalarValue},
 };
@@ -31,7 +31,7 @@ pub(super) fn long(value: u64) -> Result<i64> {
     i64::try_from(value).map_err(external)
 }
 
-pub(super) fn strings(values: impl IntoIterator<Item = (String, String)>) -> Result<ScalarValue> {
+pub(super) fn strings(values: &HashMap<String, String>) -> Result<ScalarValue> {
     let mut builder = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
     for (key, value) in values {
         builder.keys().append_value(key);
@@ -64,12 +64,21 @@ pub(super) fn bounds(values: &HashMap<i32, Datum>) -> Result<ScalarValue> {
     Ok(ScalarValue::Map(Arc::new(builder.finish())))
 }
 
-pub(super) fn map_types() -> Result<(DataType, DataType, DataType)> {
-    Ok((
-        strings([])?.data_type(),
-        counts(&HashMap::new())?.data_type(),
-        bounds(&HashMap::new())?.data_type(),
-    ))
+pub(super) fn map_type(key: DataType, value: DataType) -> DataType {
+    DataType::Map(
+        Arc::new(Field::new(
+            "entries",
+            DataType::Struct(
+                vec![
+                    Field::new("keys", key, false),
+                    Field::new("values", value, true),
+                ]
+                .into(),
+            ),
+            false,
+        )),
+        false,
+    )
 }
 
 pub(super) fn structure(fields: &Fields, values: &[ScalarValue]) -> Result<ScalarValue> {
@@ -118,11 +127,16 @@ impl PartitionLayout {
             }
         }
         // Renamed fields retain their ID. Distinct historical fields may reuse a name.
-        let mut used = std::collections::HashSet::new();
+        let original_names: HashSet<_> =
+            fields.values().map(|field| field.name().clone()).collect();
+        let mut used = HashSet::new();
         let mut output = Vec::with_capacity(fields.len());
         for (id, mut field) in fields.into_iter().rev() {
             if !used.insert(field.name().clone()) {
-                let name = format!("{}_{id}", field.name());
+                let mut name = format!("{}_{id}", field.name());
+                while original_names.contains(&name) || used.contains(&name) {
+                    name.push('_');
+                }
                 field = field.with_name(name);
                 used.insert(field.name().clone());
             }
@@ -140,39 +154,62 @@ impl PartitionLayout {
         self.ids.is_empty()
     }
 
-    /// Normalize absent partition fields to null and preserve the native Arrow type.
+    /// Resolve field positions once per manifest instead of for every file and column.
+    pub(super) fn projection(&self, spec: &PartitionSpec) -> PartitionProjection {
+        let positions: HashMap<_, _> = spec
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| field.transform != Transform::Void)
+            .map(|(index, field)| (field.field_id, index))
+            .collect();
+        let indices: Vec<_> = self
+            .ids
+            .iter()
+            .map(|id| positions.get(id).copied())
+            .collect();
+        let projected_ids = self
+            .ids
+            .iter()
+            .zip(&indices)
+            .filter_map(|(id, index)| index.map(|_| *id))
+            .collect::<Vec<_>>()
+            .into();
+        PartitionProjection {
+            spec_id: spec.spec_id(),
+            source_len: spec.fields().len(),
+            indices,
+            projected_ids,
+        }
+    }
+}
+
+/// Mapping from the manifest's own partition spec into the unified metadata struct.
+pub(super) struct PartitionProjection {
+    pub(super) spec_id: i32,
+    source_len: usize,
+    indices: Vec<Option<usize>>,
+    pub(super) projected_ids: Arc<[i32]>,
+}
+
+impl PartitionProjection {
+    /// Normalize absent partition fields to null and preserve native Arrow types.
     pub(super) fn values(
         &self,
-        spec: &PartitionSpec,
+        layout: &PartitionLayout,
         partition: &Struct,
     ) -> Result<Vec<ScalarValue>> {
-        if partition.fields().len() != spec.fields().len() {
+        if partition.fields().len() != self.source_len {
             return Err(invalid(
                 "Iceberg partition value count does not match its spec",
             ));
         }
-        self.ids
+        self.indices
             .iter()
-            .zip(&self.fields)
-            .map(|(id, field)| {
-                let value = spec
-                    .fields()
-                    .iter()
-                    .position(|part| part.field_id == *id && part.transform != Transform::Void)
-                    .and_then(|index| partition.fields()[index].as_ref());
+            .zip(&layout.fields)
+            .map(|(index, field)| {
+                let value = index.and_then(|index| partition.fields()[index].as_ref());
                 partition_scalar(value, field.data_type())
-            })
-            .collect()
-    }
-
-    pub(super) fn projected_ids(&self, spec: &PartitionSpec) -> Vec<i32> {
-        self.ids
-            .iter()
-            .copied()
-            .filter(|id| {
-                spec.fields()
-                    .iter()
-                    .any(|field| field.field_id == *id && field.transform != Transform::Void)
             })
             .collect()
     }
@@ -206,14 +243,12 @@ fn partition_scalar(value: Option<&Literal>, ty: &DataType) -> Result<ScalarValu
         (PrimitiveLiteral::Long(v), DataType::Time64(_)) => {
             ScalarValue::Time64Microsecond(Some(*v))
         }
-        (
-            PrimitiveLiteral::Long(v),
-            DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, tz),
-        ) => ScalarValue::TimestampMicrosecond(Some(*v), tz.clone()),
-        (
-            PrimitiveLiteral::Long(v),
-            DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Nanosecond, tz),
-        ) => ScalarValue::TimestampNanosecond(Some(*v), tz.clone()),
+        (PrimitiveLiteral::Long(v), DataType::Timestamp(TimeUnit::Microsecond, tz)) => {
+            ScalarValue::TimestampMicrosecond(Some(*v), tz.clone())
+        }
+        (PrimitiveLiteral::Long(v), DataType::Timestamp(TimeUnit::Nanosecond, tz)) => {
+            ScalarValue::TimestampNanosecond(Some(*v), tz.clone())
+        }
         (PrimitiveLiteral::Int128(v), DataType::Decimal128(precision, scale)) => {
             ScalarValue::Decimal128(Some(*v), *precision, *scale)
         }

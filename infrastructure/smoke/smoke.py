@@ -326,6 +326,14 @@ def verify():
 
 
 def verify_metadata():
+    # A metadata join and a mixed data/metadata join share one pinned source table.
+    for sql, expected in (
+        ("SELECT count(*) AS n FROM events.refs r JOIN events.snapshots s ON r.snapshot_id = s.snapshot_id", 3),
+        ("SELECT SUM(e.n) AS n FROM events.files f CROSS JOIN (SELECT count(*) AS n FROM events) e", 60_093),
+        ("SELECT count(*) AS n FROM metadata_many.files", 300),
+    ):
+        result = read_json(f"{PROBE}/v1/query", query(sql))
+        check(result["rows"] == [{"n": expected}], f"Incorrect metadata join/count: {sql}")
     sql = "SELECT content, file_path, record_count, lower_bounds, split_offsets FROM events.files ORDER BY content, file_path"
     http_result = read_json(f"{PROBE}/v1/query", query(sql))
     rows = http_result["rows"]

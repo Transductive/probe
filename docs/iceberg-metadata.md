@@ -93,7 +93,7 @@ ORDER BY file_size_in_bytes DESC;
 
 ## Execution and Scope
 
-Metadata relations resolve within the selected catalog and database using the same request-local Iceberg table instance as data queries. The `IcebergMetadataScan` operator participates in the DataFusion physical plan, engine admission, cancellation and profiling. Manifest reads occur on demand, one manifest at a time, and rows are delivered in bounded Arrow batches. Partition statistics require aggregating live manifest entries before delivery and reserve DataFusion memory as distinct partitions accumulate.
+Metadata relations resolve within the selected catalog and database using the same request-local Iceberg table instance as data queries. The `IcebergMetadataScan` operator participates in the DataFusion physical plan, engine admission, cancellation and profiling. Manifest reads occur on demand, one manifest at a time, and rows are delivered in bounded Arrow batches. DataFusion projection determines which metadata values are constructed, so queries such as `COUNT(*)` can avoid constructing file-statistics maps and partition structs. Partition statistics require aggregating live manifest entries before delivery and reserve DataFusion memory as distinct partitions accumulate.
 
 Iceberg Rust 0.11 currently materializes individual Avro manifests and the manifest list during decoding. Probe accounts for their retained memory approximately. Native metadata serialization is used to enumerate references because this Iceberg version does not expose a public reference iterator. Very large manifests and partition aggregations remain subject to engine and query limits. Predicate evaluation and SQL aggregation use DataFusion.
 
