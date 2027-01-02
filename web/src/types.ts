@@ -12,6 +12,7 @@ export type QueryStatus =
 export interface QueryActivity {
   metadata_only?: boolean;
   cache_hit?: boolean;
+  cache?: CachePopulation;
   id: string;
   transport: string;
   catalog: string;
@@ -33,6 +34,12 @@ export interface QueryActivity {
   delivery_channel: DeliveryChannel | null;
   delivery_status?: "not_started" | "pending" | "awaiting_cursor" | "streaming" | "completed" | "interrupted" | "abandoned";
   delivery_finished_at_ms?: number | null;
+}
+
+export interface CachePopulation {
+  status: "not_requested" | "bypassed" | "hit" | "pending" | "stored" | "rejected";
+  reason: string | null;
+  requested_ttl_seconds: number | null;
 }
 
 export function isQueryActive(query: QueryActivity) {

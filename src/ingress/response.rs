@@ -19,8 +19,8 @@ use serde_json::Value;
 use crate::limits::{Reservation, ResultBudget};
 use crate::{
     contract::{
-        BatchSource, CursorPublication, DeliveryChannel, PreviewEncoding, QueryBatches,
-        QueryCursor, QuerySchema,
+        BatchSource, CachePopulation, CursorPublication, DeliveryChannel, PreviewEncoding,
+        QueryBatches, QueryCursor, QuerySchema,
     },
     encoding::{json_rows, json_schema, serialized_size},
 };
@@ -74,12 +74,31 @@ pub(super) fn json_columns(schema: &SchemaRef) -> Vec<Column> {
 }
 
 #[derive(Serialize, SimpleObject)]
+#[graphql(name = "CachePopulation")]
+pub(super) struct CachePopulationView {
+    status: &'static str,
+    reason: Option<&'static str>,
+    requested_ttl_seconds: Option<u64>,
+}
+
+impl From<CachePopulation> for CachePopulationView {
+    fn from(cache: CachePopulation) -> Self {
+        Self {
+            status: cache.status.as_str(),
+            reason: cache.reason.map(|reason| reason.as_str()),
+            requested_ttl_seconds: cache.requested_ttl_seconds,
+        }
+    }
+}
+
+#[derive(Serialize, SimpleObject)]
 pub(super) struct ResultEnvelope {
     query_id: String,
     engine_id: Option<usize>,
     engine_uuid: Option<String>,
     backend_uuid: String,
     cache_hit: bool,
+    cache: CachePopulationView,
     columns: Vec<Column>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rows: Option<Vec<async_graphql::Json<Value>>>,
@@ -219,6 +238,7 @@ impl ResultEnvelope {
             engine_uuid: batches.engine_uuid.map(|id| id.to_string()),
             backend_uuid: batches.backend_uuid.to_string(),
             cache_hit: batches.cache_hit,
+            cache: batches.cache_population().into(),
             columns: json_columns(&batches.schema),
             rows: include_rows.then(Vec::new),
             cursor_url: None,
@@ -239,6 +259,7 @@ impl ResultEnvelope {
             engine_uuid: description.identity.engine_uuid.map(|id| id.to_string()),
             backend_uuid: description.identity.backend_uuid.to_string(),
             cache_hit: description.identity.cache_hit,
+            cache: description.identity.cache.into(),
             columns: json_columns(&description.schema),
             rows: None,
             cursor_url: None,
@@ -271,6 +292,7 @@ impl ResultEnvelope {
             reservations.extend(encoded.reservations);
             batch_count += 1;
         }
+        envelope.cache = batches.cache_population().into();
         let delivery = InlineDelivery {
             source: batches.source,
             channel,
@@ -303,6 +325,7 @@ impl ResultEnvelope {
                 engine_uuid: cursor.identity.engine_uuid.map(|id| id.to_string()),
                 backend_uuid: cursor.identity.backend_uuid.to_string(),
                 cache_hit: cursor.identity.cache_hit,
+                cache: cursor.identity.cache.into(),
                 columns,
                 rows: None,
                 cursor_url: Some(format!("/v1/cursors/{path_token}?format={format}")),

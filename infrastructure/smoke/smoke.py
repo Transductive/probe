@@ -246,9 +246,15 @@ def verify_cache():
     endpoint = f"{PROBE}/v1/query"
     with request(endpoint, query(sql, response_type="arrow", cache={"ttl_seconds": 300})) as response:
         check(response.status == 202 and response.headers["x-probe-cache-hit"] == "false", "Initial scan must execute live")
+        check(response.headers["x-probe-cache-status"] == "pending", "Unconsumed cursor must have pending cache population")
         original = json.load(response)
+        check(original["cache"]["status"] == "pending", "Cursor must report pending cache population")
+    status_url = f"{PROBE}/v1/queries/{original['query_id']}"
+    check(read_json(status_url)["cache"]["status"] == "pending", "Query status must report pending population")
     with request(f"{PROBE}{original['cursor_url']}") as response:
         check_rows((batch.to_pylist() for batch in pa.ipc.open_stream(response)), "HTTP cache population", cache_payload=True)
+    outcome = read_json(status_url)
+    check(outcome["status"] == "completed" and outcome["cache"] == {"status": "stored", "reason": None, "requested_ttl_seconds": 300}, f"Unexpected cache outcome: {outcome}")
 
     # Replay the complete ordered manifest from both Foyer tiers across protocols.
     before = read_json(f"{PROBE}/engines")["workload"]["counters"]["submitted"]
@@ -265,11 +271,13 @@ def verify_cache():
 
     with request(endpoint, query(sql, response_type="arrow", cache={"bypass": True})) as response:
         check(response.headers["x-probe-cache-hit"] == "false", "Explicit bypass must execute live")
+        check(response.headers["x-probe-cache-status"] == "bypassed", "Bypass must be reported independently of execution")
         bypassed = json.load(response)
     with request(f"{PROBE}{bypassed['cursor_url']}") as response:
         check_rows((batch.to_pylist() for batch in pa.ipc.open_stream(response)), "HTTP cache bypass", cache_payload=True)
     with request(endpoint, query(sql, response_type="arrow")) as response:
         check(response.headers["x-probe-cache-hit"] == "true", "Bypass must preserve the cached result")
+        check(response.headers["x-probe-cache-status"] == "hit", "Replay must report cache hit")
         cached = json.load(response)
         check(cached["query_id"] != original["query_id"] and cached["engine_id"] is None, "Cache hit must have a new identity without an engine")
     with request(f"{PROBE}{cached['cursor_url']}") as response:

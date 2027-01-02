@@ -4,7 +4,7 @@ Open the [Query Console](http://localhost:8080/) after [starting Probe](../CONTR
 An active query can be computing, waiting for a cursor claim or delivering
 a result. Start with the query's engine assignment before interpreting load.
 
-The SQL Workspace offers existing-cache, populate-on-miss, and bypass modes with a client-selected TTL. A cached response has a fresh query ID and the inspector displays Result Cache instead of an engine assignment. Query Flow reports shared cache capacity and counts, and cache replay consumes no DataFusion engine slot.
+The SQL Workspace offers existing-cache, populate-on-miss, and bypass modes with a client-selected TTL. A cached response has a fresh query ID and the inspector displays Result Cache instead of an engine assignment. The Query Inspector reports cache population status, the requested TTL, and any cache rejection reason independently of execution and delivery. Query Flow reports shared cache capacity and counts, and cache replay consumes no DataFusion engine slot. Clients can also retrieve the lightweight query status through `GET /v1/queries/{id}`.
 
 ![Probe Query Console showing a live admission queue and three DataFusion engines](images/query-console.png)
 

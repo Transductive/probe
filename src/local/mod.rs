@@ -40,9 +40,9 @@ use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::contract::{
-    BatchSource, DeliveryChannel, ErrorKind, IngressRequestKind, InlinePreview, PreviewEncoding,
-    QueryBatches, QueryCall, QueryCursor, QueryPreview, QuerySchema, QueryService, ServiceError,
-    ServiceResult,
+    BatchSource, CachePopulation, CacheRejectionReason, DeliveryChannel, ErrorKind,
+    IngressRequestKind, InlinePreview, PreviewEncoding, QueryBatches, QueryCall, QueryCursor,
+    QueryPreview, QueryProgress, QuerySchema, QueryService, ServiceError, ServiceResult,
 };
 use crate::limits::{ResultBudget, ResultLimits};
 
@@ -317,6 +317,7 @@ impl LocalBackend {
     }
 
     async fn execute(&self, call: QueryCall) -> ServiceResult<Batches> {
+        let mut population = CachePopulation::requested(call.request.cache);
         let capture_ticket = if let Some(cache) = &self.query_cache {
             match cache.lookup(&call.request, &self.result_budget).await? {
                 Lookup::Hit(reader) => {
@@ -336,15 +337,23 @@ impl LocalBackend {
                 Lookup::Bypass => None,
             }
         } else {
+            population.reject(CacheRejectionReason::Disabled);
             None
         };
         let stream = self
             .pool
-            .execute(call.request, call.origin.as_str(), call.client)
+            .execute(call.request, call.origin.as_str(), call.client, population)
             .await
             .map_err(|error| query_error(error, ErrorKind::InvalidArgument))?;
         let capture = capture_ticket.and_then(|(cache, ticket)| {
-            CacheCapture::new(cache, ticket, &stream.schema(), self.result_budget.clone())
+            let trace = stream.cache_trace()?;
+            CacheCapture::new(
+                cache,
+                ticket,
+                &stream.schema(),
+                self.result_budget.clone(),
+                Some(trace),
+            )
         });
         Ok(Batches::new(stream, self.result_budget.clone()).with_capture(capture))
     }
@@ -439,6 +448,12 @@ impl QueryService for LocalBackend {
             .await
             .map_err(|error| query_error(error, ErrorKind::InvalidArgument))
     }
+
+    async fn query_status(&self, id: &str) -> ServiceResult<QueryProgress> {
+        self.pool.query_status(id).ok_or_else(|| {
+            ServiceError::new(ErrorKind::NotFound, "query status is no longer available")
+        })
+    }
 }
 
 struct LocalBatchSource {
@@ -456,6 +471,7 @@ impl LocalBatchSource {
             engine_uuid: identity.engine_uuid,
             backend_uuid: identity.backend_uuid,
             cache_hit: identity.cache_hit,
+            cache: identity.cache,
             source: Box::new(Self { batches, cursors }),
         }
     }
@@ -476,6 +492,10 @@ impl BatchSource for LocalBatchSource {
 
     fn is_cancelled(&self) -> bool {
         self.batches.is_cancelled()
+    }
+
+    fn cache_population(&self) -> Option<CachePopulation> {
+        Some(self.batches.cache_population())
     }
 
     fn begin_delivery(&mut self, channel: DeliveryChannel) {

@@ -39,17 +39,18 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use uuid::Uuid;
 
 use crate::contract::{
-    AdmissionLoad, BackendCapacity, BackendResourceLoad, DeliveryChannel, EngineKind, EngineLoad,
-    EnginePoolLoad, EngineSaturationReason, EngineStorageLoad, IngressRequestKind, QueryClient,
-    QueryIdentity, QueryRequest, QuerySchema,
+    AdmissionLoad, BackendCapacity, BackendResourceLoad, CachePopulation, CacheRejectionReason,
+    DeliveryChannel, EngineKind, EngineLoad, EnginePoolLoad, EngineSaturationReason,
+    EngineStorageLoad, IngressRequestKind, QueryClient, QueryIdentity, QueryProgress, QueryRequest,
+    QuerySchema,
 };
 pub use crate::contract::{Policy, SaturationPolicy};
 use crate::limits::batch_memory_size;
 
 use super::{
     activity::{
-        ActivityLog, ActivitySnapshot, DeliveryTrace, FlowEvent, HistoryConfig, QueryDetail,
-        QueryStatus, QueryTrace, SlotPhase,
+        ActivityLog, ActivitySnapshot, CacheTrace, DeliveryTrace, FlowEvent, HistoryConfig,
+        QueryDetail, QueryStatus, QueryTrace, SlotPhase,
     },
     admission::{
         AdmissionQueue, AdmissionQueueConfig, ClientQueueLimits, ClientQueuePermit, QueueError,
@@ -1279,6 +1280,10 @@ impl EnginePool {
         self.activity.detail(id)
     }
 
+    pub(super) fn query_status(&self, id: &str) -> Option<QueryProgress> {
+        self.activity.status(id)
+    }
+
     pub fn cancel_query(&self, id: &str) -> bool {
         self.activity.cancel(id)
     }
@@ -1527,11 +1532,12 @@ impl EnginePool {
         }))
     }
 
-    pub async fn execute(
+    pub(super) async fn execute(
         &self,
         request: QueryRequest,
         transport: &'static str,
         client: QueryClient,
+        cache: CachePopulation,
     ) -> Result<QueryStream> {
         ensure!(
             !request.catalog.is_empty() && !request.database.is_empty(),
@@ -1545,6 +1551,7 @@ impl EnginePool {
             &request.database,
             &request.sql,
             client,
+            cache,
         );
         let user_cancellation = trace.cancellation();
         let mut admission_span =
@@ -1663,6 +1670,8 @@ impl EnginePool {
             &request.sql,
         );
         let transport = origin.schema_transport();
+        let mut cache = CachePopulation::requested(request.cache);
+        cache.reject(CacheRejectionReason::SchemaOnly);
         let mut trace = self.activity.begin(
             self.uuid,
             transport,
@@ -1670,6 +1679,7 @@ impl EnginePool {
             &request.database,
             &request.sql,
             client,
+            cache,
         );
         if let Err(error) = self.catalogs.check_query(&request.catalog) {
             let reason = match error
@@ -1725,6 +1735,7 @@ impl EnginePool {
             engine_uuid: Some(lease.engine.uuid),
             backend_uuid: self.uuid,
             cache_hit: false,
+            cache: trace.cache_population(),
         };
         let storage_cancellation = CancellationToken::new();
         let _cancel_storage_on_exit = storage_cancellation.clone().drop_guard();
@@ -2096,6 +2107,13 @@ pub struct QueryStream {
 }
 
 impl QueryStream {
+    pub(super) fn cache_population(&self) -> CachePopulation {
+        self.delivery.cache_population()
+    }
+
+    pub(super) fn cache_trace(&self) -> Option<CacheTrace> {
+        self.delivery.cache_trace()
+    }
     pub fn is_cancelled(&self) -> bool {
         self.user_cancellation.is_cancelled()
     }

@@ -96,6 +96,7 @@ impl QueryService for TestBackend {
                 engine_uuid: Some(ENGINE_UUID),
                 backend_uuid: BACKEND_UUID,
                 cache_hit: false,
+                cache: Default::default(),
             },
         })
     }
@@ -117,6 +118,7 @@ impl QueryService for TestBackend {
             engine_uuid: Some(ENGINE_UUID),
             backend_uuid: BACKEND_UUID,
             cache_hit: false,
+            cache: Default::default(),
             schema,
             source: Box::new(TestBatches {
                 batch: Some(batch),
@@ -134,6 +136,7 @@ impl QueryService for TestBackend {
                 engine_uuid: Some(ENGINE_UUID),
                 backend_uuid: BACKEND_UUID,
                 cache_hit: false,
+                cache: Default::default(),
             },
         })
     }

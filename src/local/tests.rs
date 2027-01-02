@@ -1226,6 +1226,7 @@ async fn shared_sampler_publishes_completed_and_cancelled_execution_metrics() {
             serde_json::from_value(query("SELECT 42")).unwrap(),
             "http",
             QueryClient::default(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -1255,6 +1256,7 @@ async fn shared_sampler_publishes_completed_and_cancelled_execution_metrics() {
             serde_json::from_value(query("SELECT 43")).unwrap(),
             "http",
             QueryClient::default(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -1317,6 +1319,7 @@ async fn exact_query_cache_is_shared_across_transports_and_bypass_preserves_entr
     for _ in 0..2 {
         let response = post(&router, "/v1/query", query(sql)).await;
         assert_eq!(response.headers()["x-probe-cache-hit"], "false");
+        assert_eq!(response.headers()["x-probe-cache-status"], "not_requested");
         body(response).await;
     }
     let mut submitted = query(sql);
@@ -1324,7 +1327,12 @@ async fn exact_query_cache_is_shared_across_transports_and_bypass_preserves_entr
     let response = post(&router, "/v1/query", submitted).await;
     let source_id = response.headers()["x-probe-query-id"].clone();
     assert_eq!(response.headers()["x-probe-cache-hit"], "false");
-    body(response).await;
+    assert_eq!(response.headers()["x-probe-cache-status"], "stored");
+    let populated: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(
+        populated["cache"],
+        json!({"status":"stored","reason":null,"requested_ttl_seconds":5})
+    );
     let before = app.pool.status().workload.unwrap().counters.submitted;
     let response = post(&router, "/v1/query", query(sql)).await;
     assert_eq!(response.headers()["x-probe-cache-hit"], "true");
@@ -1333,15 +1341,17 @@ async fn exact_query_cache_is_shared_across_transports_and_bypass_preserves_entr
     let result: Value = serde_json::from_slice(&body(response).await).unwrap();
     assert_eq!(result["engine_id"], Value::Null);
     assert_eq!(result["cache_hit"], true);
+    assert_eq!(result["cache"]["status"], "hit");
     assert_eq!(result["rows"], json!([{"n":42}]));
     assert_eq!(
         app.pool.status().workload.unwrap().counters.submitted,
         before
     );
-    let gql = post(&router, "/graphql", json!({"query": "{ sql(catalog: \"local\", database: \"public\", sql: \"SELECT 42 AS n\") { cacheHit engineId rows } }"})).await;
+    let gql = post(&router, "/graphql", json!({"query": "{ sql(catalog: \"local\", database: \"public\", sql: \"SELECT 42 AS n\") { cacheHit cache { status reason requestedTtlSeconds } engineId rows } }"})).await;
     let result: Value = serde_json::from_slice(&body(gql).await).unwrap();
     assert_eq!(result["data"]["sql"]["cacheHit"], true, "{result}");
     assert_eq!(result["data"]["sql"]["engineId"], Value::Null);
+    assert_eq!(result["data"]["sql"]["cache"]["status"], "hit");
     let flight = Flight::new(app.clone());
     let info = flight
         .get_flight_info(tonic::Request::new(FlightDescriptor::new_cmd(
@@ -1350,6 +1360,7 @@ async fn exact_query_cache_is_shared_across_transports_and_bypass_preserves_entr
         .await
         .unwrap();
     assert_eq!(info.metadata().get("x-probe-cache-hit").unwrap(), "true");
+    assert_eq!(info.metadata().get("x-probe-cache-status").unwrap(), "hit");
     let ticket = info.into_inner().endpoint[0].ticket.clone().unwrap();
     let stream = flight.do_get(tonic::Request::new(ticket)).await.unwrap();
     assert_eq!(stream.metadata().get("x-probe-cache-hit").unwrap(), "true");
@@ -1367,6 +1378,7 @@ async fn exact_query_cache_is_shared_across_transports_and_bypass_preserves_entr
     bypass["cache"] = json!({"bypass":true, "ttl_seconds":5});
     let response = post(&router, "/v1/query", bypass).await;
     assert_eq!(response.headers()["x-probe-cache-hit"], "false");
+    assert_eq!(response.headers()["x-probe-cache-status"], "bypassed");
     body(response).await;
     let response = post(&router, "/v1/query", query("SELECT 42  AS n")).await;
     assert_eq!(response.headers()["x-probe-cache-hit"], "false");
@@ -1419,11 +1431,108 @@ async fn oversized_cache_capture_does_not_fail_the_query() {
     submitted["cache"] = json!({"ttl_seconds":5});
     let response = post(&router, "/v1/query", submitted).await;
     assert_eq!(response.status(), StatusCode::OK);
-    body(response).await;
+    assert_eq!(response.headers()["x-probe-cache-status"], "rejected");
+    assert_eq!(
+        response.headers()["x-probe-cache-rejection-reason"],
+        "entry_too_large"
+    );
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(result["cache"]["reason"], "entry_too_large");
     assert_eq!(app.query_cache.as_ref().unwrap().snapshot()["inserted"], 0);
     let response = post(&router, "/v1/query", query(sql)).await;
     assert_eq!(response.headers()["x-probe-cache-hit"], "false");
     body(response).await;
+}
+
+#[tokio::test]
+async fn cache_capacity_rejection_is_reported_without_interrupting_cursor() {
+    let app = cached_app(super::QueryCacheConfig {
+        memory_bytes: 256 * 1024,
+        max_entry_bytes: 128 * 1024,
+        ..Default::default()
+    })
+    .await;
+    let router = test_router(app.clone());
+    let mut submitted = query("SELECT n FROM generate_series(1, 50000) AS t(n)");
+    submitted["cache"] = json!({"ttl_seconds":300});
+    submitted["response_type"] = json!("arrow");
+    let response = post(&router, "/v1/query", submitted).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(response.headers()["x-probe-cache-status"], "pending");
+    let ticket: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(ticket["cache"]["status"], "pending");
+    let id = ticket["query_id"].as_str().unwrap();
+    let path = format!("/v1/queries/{id}");
+    let pending: Value = serde_json::from_slice(&body(get(&router, &path).await).await).unwrap();
+    assert_eq!(pending["cache"]["status"], "pending");
+    let response = get(&router, ticket["cursor_url"].as_str().unwrap()).await;
+    let bytes = body(response).await;
+    let rows: usize = StreamReader::try_new(Cursor::new(bytes), None)
+        .unwrap()
+        .map(|batch| batch.unwrap().num_rows())
+        .sum();
+    assert_eq!(rows, 50000);
+    let result: Value = serde_json::from_slice(&body(get(&router, &path).await).await).unwrap();
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["delivery_status"], "completed");
+    assert_eq!(
+        result["cache"],
+        json!({"status":"rejected","reason":"capacity_exhausted","requested_ttl_seconds":300})
+    );
+    assert!(result.get("sql").is_none());
+    let detail: Value =
+        serde_json::from_slice(&body(get(&router, &format!("/v1/admin/queries/{id}")).await).await)
+            .unwrap();
+    assert_eq!(detail["query"]["cache"], result["cache"]);
+    assert_eq!(app.query_cache.as_ref().unwrap().snapshot()["inserted"], 0);
+}
+
+#[tokio::test]
+async fn cache_outcome_reports_disabled_schema_only_and_cancelled_capture() {
+    let disabled = cached_app(super::QueryCacheConfig {
+        memory_bytes: 0,
+        ..Default::default()
+    })
+    .await;
+    let router = test_router(disabled);
+    let mut submitted = query("SELECT 42 AS n");
+    submitted["cache"] = json!({"ttl_seconds":300});
+    let response = post(&router, "/v1/query", submitted).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(result["rows"], json!([{"n":42}]));
+    assert_eq!(result["cache"]["reason"], "disabled");
+
+    let router = test_router(cached_app(Default::default()).await);
+    let response = post(&router, "/graphql", json!({"query":"{ sql(catalog: \"local\", database: \"public\", sql: \"SELECT 42\", cache: {ttlSeconds: 300}) { queryId cache { status reason requestedTtlSeconds } } }"})).await;
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(
+        result["data"]["sql"]["cache"],
+        json!({"status":"rejected","reason":"schema_only","requestedTtlSeconds":300}),
+        "{result}"
+    );
+
+    let mut submitted = query("SELECT n FROM generate_series(1, 50000) AS t(n)");
+    submitted["cache"] = json!({"ttl_seconds":300});
+    let response = post(&router, "/v1/query", submitted).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    let id = result["query_id"].as_str().unwrap();
+    assert_eq!(
+        post(
+            &router,
+            &format!("/v1/admin/queries/{id}/cancel"),
+            json!(null)
+        )
+        .await
+        .status(),
+        StatusCode::ACCEPTED
+    );
+    let status: Value =
+        serde_json::from_slice(&body(get(&router, &format!("/v1/queries/{id}")).await).await)
+            .unwrap();
+    assert_eq!(status["cache"]["status"], "rejected");
+    assert_eq!(status["cache"]["reason"], "cancelled");
 }
 
 async fn configured_app(
@@ -1505,6 +1614,7 @@ async fn idle_stream_releases_slot_without_consumer_polling_and_cursor_uses_its_
             serde_json::from_value::<QueryRequest>(query("SELECT 42")).unwrap(),
             "http",
             QueryClient::default(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -1632,6 +1742,7 @@ async fn drain_rejects_queued_and_new_queries_and_allows_admitted_streams_to_fin
             serde_json::from_value::<QueryRequest>(query("SELECT 42")).unwrap(),
             "http",
             QueryClient::default(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -2193,6 +2304,7 @@ async fn admission_toggle_and_saturation_policies() {
                 serde_json::from_value(query("SELECT 1")).unwrap(),
                 "http",
                 QueryClient::default(),
+                Default::default(),
             )
             .await
             .unwrap();
@@ -2202,6 +2314,7 @@ async fn admission_toggle_and_saturation_policies() {
                 serde_json::from_value(query("SELECT 2")).unwrap(),
                 "http",
                 QueryClient::default(),
+                Default::default(),
             ),
         )
         .await

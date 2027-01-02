@@ -46,7 +46,9 @@
               },
               "X-Probe-Engine-UUID": { "$ref": "#/components/headers/EngineUuid" },
               "X-Probe-Backend-UUID": { "$ref": "#/components/headers/BackendUuid" },
-              "X-Probe-Cache-Hit": { "schema": { "type": "boolean" } }
+              "X-Probe-Cache-Hit": { "schema": { "type": "boolean" } },
+              "X-Probe-Cache-Status": { "$ref": "#/components/headers/CacheStatus" },
+              "X-Probe-Cache-Rejection-Reason": { "$ref": "#/components/headers/CacheRejectionReason" }
             },
             "content": {
               "application/json": {
@@ -68,7 +70,9 @@
               "X-Probe-Engine-Id": { "schema": { "type": "integer", "minimum": 0 } },
               "X-Probe-Engine-UUID": { "$ref": "#/components/headers/EngineUuid" },
               "X-Probe-Backend-UUID": { "$ref": "#/components/headers/BackendUuid" },
-              "X-Probe-Cache-Hit": { "schema": { "type": "boolean" } }
+              "X-Probe-Cache-Hit": { "schema": { "type": "boolean" } },
+              "X-Probe-Cache-Status": { "$ref": "#/components/headers/CacheStatus" },
+              "X-Probe-Cache-Rejection-Reason": { "$ref": "#/components/headers/CacheRejectionReason" }
             },
             "content": {
               "application/json": {
@@ -91,6 +95,21 @@
             }
           },
           "500": { "$ref": "#/components/responses/Internal" }
+        }
+      }
+    },
+    "/v1/queries/{id}": {
+      "get": {
+        "tags": ["Queries"],
+        "summary": "Read query execution, delivery and cache population status",
+        "description": "Use the query UUID from HTTP, Flight or GraphQL. Cache rejection is independent of SQL execution. Status is available for active queries and retained query history on the owning backend.",
+        "operationId": "queryStatus",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "responses": {
+          "200": { "description": "Current query status", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/QueryProgress" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "description": "Query is unknown or its retained history has expired", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+          "429": { "$ref": "#/components/responses/ResourceExhausted" }
         }
       }
     },
@@ -126,7 +145,9 @@
               "X-Probe-Engine-Id": { "schema": { "type": "integer", "minimum": 0 } },
               "X-Probe-Engine-UUID": { "$ref": "#/components/headers/EngineUuid" },
               "X-Probe-Backend-UUID": { "$ref": "#/components/headers/BackendUuid" },
-              "X-Probe-Cache-Hit": { "schema": { "type": "boolean" } }
+              "X-Probe-Cache-Hit": { "schema": { "type": "boolean" } },
+              "X-Probe-Cache-Status": { "$ref": "#/components/headers/CacheStatus" },
+              "X-Probe-Cache-Rejection-Reason": { "$ref": "#/components/headers/CacheRejectionReason" }
             },
             "content": {
               "application/x-ndjson": {
@@ -737,7 +758,9 @@
     },
     "headers": {
       "EngineUuid": { "description": "Engine identity for its lifetime", "schema": { "type": "string", "format": "uuid" } },
-      "BackendUuid": { "description": "Backend instance identity for its lifetime", "schema": { "type": "string", "format": "uuid" } }
+      "BackendUuid": { "description": "Backend instance identity for its lifetime", "schema": { "type": "string", "format": "uuid" } },
+      "CacheStatus": { "description": "Cache outcome at response creation; poll query status for completion", "schema": { "$ref": "#/components/schemas/CacheStatus" } },
+      "CacheRejectionReason": { "description": "Present if cache population was rejected at response creation", "schema": { "$ref": "#/components/schemas/CacheRejectionReason" } }
     },
     "schemas": {
       "CatalogSummary": {
@@ -867,6 +890,33 @@
           }
         }
       },
+      "CacheStatus": {
+        "type": "string",
+        "enum": ["not_requested", "bypassed", "hit", "pending", "stored", "rejected"]
+      },
+      "CacheRejectionReason": {
+        "type": "string",
+        "enum": ["disabled", "capacity_exhausted", "entry_too_large", "memory_pressure", "encoding_failed", "evicted_before_completion", "catalog_changed", "superseded", "query_failed", "cancelled", "incomplete_result", "schema_only"]
+      },
+      "CachePopulation": {
+        "type": "object",
+        "required": ["status", "reason", "requested_ttl_seconds"],
+        "properties": {
+          "status": { "$ref": "#/components/schemas/CacheStatus" },
+          "reason": { "oneOf": [{ "$ref": "#/components/schemas/CacheRejectionReason" }, { "type": "null" }] },
+          "requested_ttl_seconds": { "type": ["integer", "null"], "minimum": 0 }
+        }
+      },
+      "QueryProgress": {
+        "type": "object",
+        "required": ["query_id", "status", "delivery_status", "cache"],
+        "properties": {
+          "query_id": { "type": "string", "format": "uuid" },
+          "status": { "type": "string", "enum": ["received", "queued", "planning", "streaming", "awaiting_cursor", "completed", "failed", "cancelled", "rejected"] },
+          "delivery_status": { "type": "string", "enum": ["not_started", "pending", "awaiting_cursor", "streaming", "completed", "interrupted", "abandoned"] },
+          "cache": { "$ref": "#/components/schemas/CachePopulation" }
+        }
+      },
       "Column": {
         "type": "object",
         "required": ["name", "data_type", "nullable"],
@@ -881,13 +931,14 @@
       },
       "InlineResult": {
         "type": "object",
-        "required": ["query_id", "engine_id", "engine_uuid", "backend_uuid", "cache_hit", "columns", "rows"],
+        "required": ["query_id", "engine_id", "engine_uuid", "backend_uuid", "cache_hit", "cache", "columns", "rows"],
         "properties": {
           "query_id": { "type": "string", "format": "uuid" },
           "engine_id": { "type": ["integer", "null"] },
           "engine_uuid": { "type": ["string", "null"], "format": "uuid" },
           "backend_uuid": { "type": "string", "format": "uuid" },
           "cache_hit": { "type": "boolean" },
+          "cache": { "$ref": "#/components/schemas/CachePopulation" },
           "columns": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/Column" }
@@ -901,13 +952,14 @@
       },
       "CursorResult": {
         "type": "object",
-        "required": ["query_id", "engine_id", "engine_uuid", "backend_uuid", "cache_hit", "columns", "cursor_url", "flight_ticket"],
+        "required": ["query_id", "engine_id", "engine_uuid", "backend_uuid", "cache_hit", "cache", "columns", "cursor_url", "flight_ticket"],
         "properties": {
           "query_id": { "type": "string", "format": "uuid" },
           "engine_id": { "type": ["integer", "null"] },
           "engine_uuid": { "type": ["string", "null"], "format": "uuid" },
           "backend_uuid": { "type": "string", "format": "uuid" },
           "cache_hit": { "type": "boolean" },
+          "cache": { "$ref": "#/components/schemas/CachePopulation" },
           "columns": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/Column" }
@@ -1244,6 +1296,7 @@
           "id": { "type": "string" },
           "metadata_only": { "type": "boolean", "description": "Schema planning operation with no record execution" },
           "cache_hit": { "type": "boolean", "description": "Result replay that did not acquire an engine slot" },
+          "cache": { "$ref": "#/components/schemas/CachePopulation" },
           "transport": { "type": "string" },
           "catalog": { "type": "string" },
           "database": { "type": "string" },

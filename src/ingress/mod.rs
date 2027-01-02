@@ -411,6 +411,7 @@ async fn limit_http(
     }
     let sensitive = path == "/graphql"
         || path.starts_with("/v1/query")
+        || path.starts_with("/v1/queries/")
         || path.starts_with("/v1/cursors/")
         || path.starts_with("/v1/admin");
     let idle = state.delivery_idle;

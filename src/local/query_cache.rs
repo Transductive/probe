@@ -28,9 +28,11 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    contract::{ErrorKind, QueryCacheOptions, QueryRequest, ServiceError},
-    limits::{BudgetedWriter, ResultBudget, hold_bytes},
+    contract::{CacheRejectionReason, ErrorKind, QueryCacheOptions, QueryRequest, ServiceError},
+    limits::{BudgetedWriter, ResultBudget, hold_bytes, is_encoded_limit},
 };
+
+use super::activity::CacheTrace;
 
 /// Backend-wide capacity and protection settings for exact-query caching.
 #[derive(Clone, Debug)]
@@ -310,6 +312,17 @@ impl QueryCache {
             .add(1, &[opentelemetry::KeyValue::new("outcome", outcome)]);
     }
 
+    fn skip(&self, reason: CacheRejectionReason) {
+        self.counters.skipped.fetch_add(1, Ordering::Relaxed);
+        self.events.add(
+            1,
+            &[
+                opentelemetry::KeyValue::new("outcome", "skipped"),
+                opentelemetry::KeyValue::new("reason", reason.as_str()),
+            ],
+        );
+    }
+
     fn ttl(&self, options: QueryCacheOptions) -> Result<Option<Duration>, ServiceError> {
         let ttl = options.ttl_seconds.map(Duration::from_secs);
         if ttl.is_some_and(|ttl| ttl.is_zero() || ttl > self.config.max_ttl) {
@@ -446,29 +459,26 @@ impl QueryCache {
         drop(entries);
     }
 
-    fn publish(&self, ticket: CacheTicket, group: BatchGroup) {
-        let Some(ttl) = ticket.ttl else {
-            return;
-        };
+    fn publish(&self, ticket: CacheTicket, group: BatchGroup) -> Result<(), CacheRejectionReason> {
+        let ttl = ticket.ttl.ok_or(CacheRejectionReason::IncompleteResult)?;
         if !group.complete() {
-            self.event(&self.counters.skipped, "skipped");
-            return;
+            return Err(CacheRejectionReason::EvictedBeforeCompletion);
         }
         let now = Instant::now();
-        let Some(expires) = now.checked_add(ttl) else {
-            return;
-        };
+        let expires = now
+            .checked_add(ttl)
+            .ok_or(CacheRejectionReason::IncompleteResult)?;
         let mut removed = Vec::new();
         let mut deadlines = self.deadlines.lock().unwrap();
         if ticket.generation != deadlines.generation {
-            return;
+            return Err(CacheRejectionReason::CatalogChanged);
         }
         if deadlines
             .entries
             .get(&ticket.key)
             .is_some_and(|entry| entry.expires > now)
         {
-            return; // Another successful execution already populated this exact key.
+            return Err(CacheRejectionReason::Superseded);
         }
         if let Some(entry) = deadlines.remove(&ticket.key) {
             removed.push(entry);
@@ -490,6 +500,7 @@ impl QueryCache {
         };
         deadlines.insert(ticket.key, entry);
         self.event(&self.counters.inserted, "inserted");
+        Ok(())
     }
 
     pub fn snapshot(&self) -> serde_json::Value {
@@ -527,6 +538,7 @@ pub(super) struct CacheCapture {
     ticket: CacheTicket,
     group: BatchGroup,
     budget: Arc<ResultBudget>,
+    trace: Option<CacheTrace>,
 }
 
 impl CacheCapture {
@@ -535,6 +547,7 @@ impl CacheCapture {
         ticket: CacheTicket,
         schema: &SchemaRef,
         budget: Arc<ResultBudget>,
+        trace: Option<CacheTrace>,
     ) -> Option<Self> {
         ticket.ttl?;
         let capacity = cache
@@ -546,46 +559,88 @@ impl CacheCapture {
             cache,
             ticket,
             budget,
+            trace,
         };
-        if capture.insert(schema, None).is_err() {
-            capture
-                .cache
-                .event(&capture.cache.counters.skipped, "skipped");
+        if let Err(reason) = capture.insert(schema, None) {
+            capture.reject(reason);
             return None;
         }
         Some(capture)
     }
 
     pub fn write(mut self, batch: &RecordBatch) -> Option<Self> {
-        if self.insert(&batch.schema(), Some(batch)).is_ok() {
-            Some(self)
-        } else {
-            self.cache.event(&self.cache.counters.skipped, "skipped");
-            None
+        match self.insert(&batch.schema(), Some(batch)) {
+            Ok(()) => Some(self),
+            Err(reason) => {
+                self.reject(reason);
+                None
+            }
         }
     }
 
     pub fn finish(self) {
-        self.cache.publish(self.ticket, self.group);
+        if self.trace.as_ref().is_some_and(|trace| !trace.pending()) {
+            return;
+        }
+        let result = self.cache.publish(self.ticket, self.group);
+        if let Err(reason) = result {
+            self.cache.skip(reason);
+        }
+        if let Some(trace) = &self.trace {
+            trace.finish(result);
+        }
     }
 
-    fn insert(&mut self, schema: &SchemaRef, batch: Option<&RecordBatch>) -> Result<()> {
+    pub fn reject(self, reason: CacheRejectionReason) {
+        self.cache.skip(reason);
+        if let Some(trace) = &self.trace {
+            trace.finish(Err(reason));
+        }
+    }
+
+    fn insert(
+        &mut self,
+        schema: &SchemaRef,
+        batch: Option<&RecordBatch>,
+    ) -> Result<(), CacheRejectionReason> {
         // A standalone IPC stream carries any batch-specific dictionaries. The
         // default Arrow IPC options write native, uncompressed buffers.
         let mut writer = StreamWriter::try_new(
             BudgetedWriter::with_limit(self.budget.clone(), self.cache.config.max_entry_bytes),
             schema,
-        )?;
+        )
+        .map_err(cache_encoding_error)?;
         if let Some(batch) = batch {
-            writer.write(batch)?;
+            writer.write(batch).map_err(cache_encoding_error)?;
         }
-        let mut writer = writer.into_inner()?;
+        let mut writer = writer.into_inner().map_err(cache_encoding_error)?;
         let (bytes, _reservation) = writer.take_parts();
-        ensure!(
-            self.group.insert(Bytes::from(bytes)),
-            "cached result exceeds available cache capacity"
-        );
+        if !self.group.insert(Bytes::from(bytes)) {
+            return Err(CacheRejectionReason::CapacityExhausted);
+        }
         Ok(())
+    }
+}
+
+fn cache_encoding_error(error: arrow::error::ArrowError) -> CacheRejectionReason {
+    let error = anyhow::Error::from(error);
+    if is_encoded_limit(&error) {
+        return CacheRejectionReason::EntryTooLarge;
+    }
+    if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<ServiceError>()
+            .or_else(|| {
+                cause
+                    .downcast_ref::<std::io::Error>()?
+                    .get_ref()?
+                    .downcast_ref::<ServiceError>()
+            })
+            .is_some_and(|error| error.kind == ErrorKind::ResourceExhausted)
+    }) {
+        CacheRejectionReason::MemoryPressure
+    } else {
+        CacheRejectionReason::EncodingFailed
     }
 }
 
@@ -677,7 +732,7 @@ mod tests {
             panic!("unique key must miss")
         };
         let mut capture =
-            CacheCapture::new(cache.clone(), ticket, &schema, budget.clone()).unwrap();
+            CacheCapture::new(cache.clone(), ticket, &schema, budget.clone(), None).unwrap();
         let mut expected = Vec::new();
         for index in 0..8 {
             let payload = format!("{index}:{}", "x".repeat(16 * 1024));
@@ -750,7 +805,7 @@ mod tests {
         let Lookup::Miss(ticket) = cache.lookup(&request, &budget).await.unwrap() else {
             panic!("expected miss")
         };
-        let capture = CacheCapture::new(cache.clone(), ticket, &schema, budget.clone())
+        let capture = CacheCapture::new(cache.clone(), ticket, &schema, budget.clone(), None)
             .unwrap()
             .write(&batch)
             .unwrap();
@@ -760,7 +815,7 @@ mod tests {
         assert!(!cache.cache.contains(&(abandoned_id, 0)));
         assert!(!cache.cache.contains(&(abandoned_id, 1)));
 
-        let capture = CacheCapture::new(cache.clone(), ticket, &schema, budget.clone())
+        let capture = CacheCapture::new(cache.clone(), ticket, &schema, budget.clone(), None)
             .unwrap()
             .write(&batch)
             .unwrap()
@@ -775,7 +830,7 @@ mod tests {
         ));
         assert!(!cache.cache.contains(&(id, 1)));
 
-        let capture = CacheCapture::new(cache.clone(), ticket, &schema, budget.clone())
+        let capture = CacheCapture::new(cache.clone(), ticket, &schema, budget.clone(), None)
             .unwrap()
             .write(&batch)
             .unwrap()

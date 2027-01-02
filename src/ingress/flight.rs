@@ -220,6 +220,17 @@ fn with_query_metadata<T>(
             Some(identity.backend_uuid.to_string()),
         ),
         ("x-probe-cache-hit", Some(identity.cache_hit.to_string())),
+        (
+            "x-probe-cache-status",
+            Some(identity.cache.status.as_str().to_owned()),
+        ),
+        (
+            "x-probe-cache-rejection-reason",
+            identity
+                .cache
+                .reason
+                .map(|reason| reason.as_str().to_owned()),
+        ),
     ] {
         let Some(value) = value else {
             continue;

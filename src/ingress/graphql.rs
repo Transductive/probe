@@ -51,7 +51,8 @@ use crate::{
 use super::{
     IngressState, failure, query_client,
     response::{
-        Column, Format, ResultDelivery, ResultEnvelope, encoded_json_response, json_columns,
+        CachePopulationView, Column, Format, ResultDelivery, ResultEnvelope, encoded_json_response,
+        json_columns,
     },
 };
 
@@ -123,6 +124,21 @@ fn graphql_envelope_size(
                 Value::Object(selected)
             }).collect();
             selected.insert(alias.to_owned(), Value::Array(columns));
+        } else if name == "cache" {
+            let values = serde_json::json!({
+                "status": identity.cache.status.as_str(), "reason": identity.cache.reason.map(|reason| reason.as_str()),
+                "requestedTtlSeconds": identity.cache.requested_ttl_seconds, "__typename": "CachePopulation",
+            });
+            let mut cache = serde_json::Map::new();
+            for selection in field.selection_set() {
+                if let Some(value) = values.get(selection.name()) {
+                    cache.insert(
+                        selection.alias().unwrap_or(selection.name()).to_owned(),
+                        value.clone(),
+                    );
+                }
+            }
+            selected.insert(alias.to_owned(), Value::Object(cache));
         } else if let Some(value) = fields.get(name) {
             selected.insert(alias.to_owned(), value.clone());
         }
@@ -299,6 +315,7 @@ struct ResultBatch {
     engine_uuid: Option<String>,
     backend_uuid: String,
     cache_hit: bool,
+    cache: CachePopulationView,
     columns: Vec<Column>,
     rows: Vec<async_graphql::Json<Value>>,
 }
@@ -330,20 +347,29 @@ impl ReadSubscriptions {
             let queries = queries?;
             if !include_rows {
                 let description = queries.schema(call).await.map_err(query_error)?;
-                yield ResultBatch { query_id: description.identity.query_id, engine_id: description.identity.engine_id, engine_uuid: description.identity.engine_uuid.map(|id| id.to_string()), backend_uuid: description.identity.backend_uuid.to_string(), cache_hit: description.identity.cache_hit, columns: json_columns(&description.schema), rows: Vec::new() };
+                yield ResultBatch { query_id: description.identity.query_id, engine_id: description.identity.engine_id, engine_uuid: description.identity.engine_uuid.map(|id| id.to_string()), backend_uuid: description.identity.backend_uuid.to_string(), cache_hit: description.identity.cache_hit, cache: description.identity.cache.into(), columns: json_columns(&description.schema), rows: Vec::new() };
                 return;
             }
             let mut batches = queries.stream(call).await.map_err(query_error)?;
             let budget = budget?;
             let schema = json_columns(&batches.schema);
-            let overhead = graphql_envelope_size(&ctx, &batches.identity(), &schema, true)?;
-            let limit = budget.limits.encoded_bytes.checked_sub(overhead.saturating_sub(2))
-                .filter(|limit| *limit >= 2)
-                .ok_or_else(|| query_error(ServiceError::new(ErrorKind::ResourceExhausted, "GraphQL batch envelope exceeds the encoded byte limit")))?;
+            let batch_limit = |identity: &QueryIdentity| {
+                let overhead = graphql_envelope_size(&ctx, identity, &schema, true)?;
+                budget.limits.encoded_bytes.checked_sub(overhead.saturating_sub(2))
+                    .filter(|limit| *limit >= 2)
+                    .ok_or_else(|| query_error(ServiceError::new(ErrorKind::ResourceExhausted, "GraphQL batch envelope exceeds the encoded byte limit")))
+            };
+            let mut identity = batches.identity();
+            let mut limit = batch_limit(&identity)?;
             batches.source.begin_delivery(DeliveryChannel::GraphqlSubscription);
             let mut sent_rows = false;
             while let Some(batch) = batches.source.next().await {
                 let batch = batch.map_err(query_error)?;
+                let cache = batches.cache_population();
+                if cache != identity.cache {
+                    identity.cache = cache;
+                    limit = batch_limit(&identity)?;
+                }
                 let mut offset = 0;
                 let mut preferred = batch.num_rows();
                 while offset < batch.num_rows() {
@@ -353,7 +379,7 @@ impl ReadSubscriptions {
                     if batches.source.is_cancelled() { Err(query_error(ServiceError::new(ErrorKind::Cancelled, "query delivery cancelled")))?; }
                     sent_rows = true;
                     preferred = if encoded.bytes < limit / 2 { count.saturating_mul(2) } else { count };
-                    yield ResultBatch { query_id: batches.query_id.clone(), engine_id: batches.engine_id, engine_uuid: batches.engine_uuid.map(|id| id.to_string()), backend_uuid: batches.backend_uuid.to_string(), cache_hit: batches.cache_hit, columns: schema.clone(), rows: encoded.rows.into_iter().map(async_graphql::Json).collect() };
+                    yield ResultBatch { query_id: batches.query_id.clone(), engine_id: batches.engine_id, engine_uuid: batches.engine_uuid.map(|id| id.to_string()), backend_uuid: batches.backend_uuid.to_string(), cache_hit: batches.cache_hit, cache: identity.cache.into(), columns: schema.clone(), rows: encoded.rows.into_iter().map(async_graphql::Json).collect() };
                     if operation.as_ref().is_some_and(|state| state.failed.load(Ordering::Acquire)) { return; }
                     batches.source.delivered(DeliveryChannel::GraphqlSubscription, count, 1);
                     drop(encoded.reservations);
@@ -362,7 +388,12 @@ impl ReadSubscriptions {
             }
             if !sent_rows {
                 if batches.source.is_cancelled() { Err(query_error(ServiceError::new(ErrorKind::Cancelled, "query delivery cancelled")))?; }
-                yield ResultBatch { query_id: batches.query_id.clone(), engine_id: batches.engine_id, engine_uuid: batches.engine_uuid.map(|id| id.to_string()), backend_uuid: batches.backend_uuid.to_string(), cache_hit: batches.cache_hit, columns: schema, rows: Vec::new() };
+                let cache = batches.cache_population();
+                if cache != identity.cache {
+                    identity.cache = cache;
+                    batch_limit(&identity)?;
+                }
+                yield ResultBatch { query_id: batches.query_id.clone(), engine_id: batches.engine_id, engine_uuid: batches.engine_uuid.map(|id| id.to_string()), backend_uuid: batches.backend_uuid.to_string(), cache_hit: batches.cache_hit, cache: identity.cache.into(), columns: schema, rows: Vec::new() };
                 if operation.as_ref().is_some_and(|state| state.failed.load(Ordering::Acquire)) { return; }
             }
             batches.source.finish_delivery(DeliveryChannel::GraphqlSubscription);

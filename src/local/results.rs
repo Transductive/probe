@@ -20,7 +20,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    contract::{DeliveryChannel, ErrorKind, PreviewEncoding, QueryIdentity, ServiceError},
+    contract::{
+        CachePopulation, CacheRejectionReason, DeliveryChannel, ErrorKind, PreviewEncoding,
+        QueryIdentity, ServiceError,
+    },
     encoding::measure_json,
     limits::{Reservation, ResultBudget, batch_memory_size},
 };
@@ -135,6 +138,12 @@ impl CachedStream {
 }
 
 impl ResultStream {
+    fn cache_population(&self) -> CachePopulation {
+        match self {
+            Self::Live(stream) => stream.cache_population(),
+            Self::Cached(stream) => stream.trace.cache_population(),
+        }
+    }
     fn is_cancelled(&self) -> bool {
         match self {
             Self::Live(stream) => stream.is_cancelled(),
@@ -177,6 +186,7 @@ impl Batches {
                 engine_uuid: Some(stream.engine_uuid),
                 backend_uuid: stream.backend_uuid,
                 cache_hit: false,
+                cache: stream.cache_population(),
             },
             buffered: VecDeque::new(),
             buffered_bytes: 0,
@@ -206,6 +216,7 @@ impl Batches {
             engine_uuid: None,
             backend_uuid,
             cache_hit: true,
+            cache: trace.cache_population(),
         };
         let schema = reader.schema();
         let cancellation = trace.cancellation();
@@ -239,7 +250,13 @@ impl Batches {
     }
 
     pub fn identity(&self) -> QueryIdentity {
-        self.identity.clone()
+        let mut identity = self.identity.clone();
+        identity.cache = self.cache_population();
+        identity
+    }
+
+    pub fn cache_population(&self) -> CachePopulation {
+        self.stream.cache_population()
     }
 
     pub fn delivered(&mut self, channel: DeliveryChannel, rows: usize, batches: usize) {
@@ -277,7 +294,13 @@ impl Batches {
                 if let Err(error) = self.stream.check_open().await {
                     self.buffered.clear();
                     self.buffered_bytes = 0;
-                    self.capture = None;
+                    if let Some(capture) = self.capture.take() {
+                        capture.reject(if self.stream.is_cancelled() {
+                            CacheRejectionReason::Cancelled
+                        } else {
+                            CacheRejectionReason::QueryFailed
+                        });
+                    }
                     return Some(Err(error));
                 }
                 self.current = Some(reservation);
@@ -303,7 +326,9 @@ impl Batches {
             Some(Ok(batch)) => {
                 let reservation = match self.reserve(&batch) {
                     Err(_) if self.capture.is_some() => {
-                        self.capture = None;
+                        if let Some(capture) = self.capture.take() {
+                            capture.reject(CacheRejectionReason::MemoryPressure);
+                        }
                         self.reserve(&batch)
                     }
                     result => result,
@@ -320,20 +345,30 @@ impl Batches {
                         Some(Ok((batch, reservation)))
                     }
                     Err(error) => {
-                        self.capture = None;
+                        if let Some(capture) = self.capture.take() {
+                            capture.reject(CacheRejectionReason::MemoryPressure);
+                        }
                         Some(Err(error))
                     }
                 }
             }
             Some(Err(error)) => {
-                self.capture = None;
+                if let Some(capture) = self.capture.take() {
+                    capture.reject(if self.stream.is_cancelled() {
+                        CacheRejectionReason::Cancelled
+                    } else {
+                        CacheRejectionReason::QueryFailed
+                    });
+                }
                 Some(Err(error))
             }
             None => {
-                if let Some(capture) = self.capture.take()
-                    && !self.stream.is_cancelled()
-                {
-                    let _ = tokio::task::spawn_blocking(move || capture.finish()).await;
+                if let Some(capture) = self.capture.take() {
+                    if self.stream.is_cancelled() {
+                        capture.reject(CacheRejectionReason::Cancelled);
+                    } else {
+                        let _ = tokio::task::spawn_blocking(move || capture.finish()).await;
+                    }
                 }
                 None
             }
@@ -351,6 +386,9 @@ impl Batches {
         self.pending_capture = None;
         let (capture, batch, reservation) = result?;
         if self.stream.is_cancelled() {
+            if let Some(capture) = capture {
+                capture.reject(CacheRejectionReason::Cancelled);
+            }
             return Err(QueryStopped::UserCancelled.into());
         }
         self.capture = capture;
