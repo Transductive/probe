@@ -387,12 +387,24 @@ fn stream_response(
 
 fn with_query_headers(mut response: Response, identity: &QueryIdentity) -> Response {
     for (name, value) in [
-        ("x-probe-query-id", identity.query_id.clone()),
-        ("x-probe-engine-id", identity.engine_id.to_string()),
-        ("x-probe-engine-uuid", identity.engine_uuid.to_string()),
-        ("x-probe-backend-uuid", identity.backend_uuid.to_string()),
+        ("x-probe-query-id", Some(identity.query_id.clone())),
+        (
+            "x-probe-engine-id",
+            identity.engine_id.map(|id| id.to_string()),
+        ),
+        (
+            "x-probe-engine-uuid",
+            identity.engine_uuid.map(|id| id.to_string()),
+        ),
+        (
+            "x-probe-backend-uuid",
+            Some(identity.backend_uuid.to_string()),
+        ),
+        ("x-probe-cache-hit", Some(identity.cache_hit.to_string())),
     ] {
-        if let Ok(value) = value.parse() {
+        if let Some(value) = value
+            && let Ok(value) = value.parse()
+        {
             response.headers_mut().insert(name, value);
         }
     }

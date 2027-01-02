@@ -7,7 +7,7 @@ import {
   type Field,
 } from "apache-arrow";
 
-export type SqlQuery = { catalog: string; database: string; sql: string };
+export type SqlQuery = { catalog: string; database: string; sql: string; cache?: { ttl_seconds?: number; bypass?: boolean } };
 export type ExportFormat = "arrow" | "ndjson";
 export interface ResultColumn {
   name: string;
@@ -24,6 +24,7 @@ export interface ResultProgress {
   engineId: number | null;
   engineUuid: string | null;
   backendUuid: string | null;
+  cacheHit: boolean;
 }
 export interface StreamResult extends ResultProgress {
   arrow: Blob | null;
@@ -265,6 +266,7 @@ export async function streamQuery(
     engineId: engine === null ? null : Number(engine),
     engineUuid: response.headers.get("x-probe-engine-uuid"),
     backendUuid: response.headers.get("x-probe-backend-uuid"),
+    cacheHit: response.headers.get("x-probe-cache-hit") === "true",
   };
   let parts: Uint8Array<ArrayBuffer>[] | null = [];
   const tail = new Uint8Array(8);

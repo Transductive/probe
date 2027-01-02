@@ -24,6 +24,20 @@ pub struct QueryRequest {
     pub database: String,
     /// Single read-only SQL statement.
     pub sql: String,
+    /// Optional query-result cache policy shared across all query transports.
+    #[serde(default)]
+    pub cache: QueryCacheOptions,
+}
+
+/// Client-selected policy for exact-query result caching.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct QueryCacheOptions {
+    /// On a miss, retain a successfully completed result for this many seconds.
+    /// An omitted TTL permits existing cache hits without populating the cache.
+    pub ttl_seconds: Option<u64>,
+    /// Skip cache lookup and insertion, even when a matching result exists.
+    #[serde(default)]
+    pub bypass: bool,
 }
 
 /// Request attribution, fairness identity, and optional W3C trace propagation.
@@ -241,11 +255,13 @@ pub struct QueryBatches {
     /// Unique identity of the submitted query.
     pub query_id: String,
     /// Zero-based position of its engine in the current backend pool.
-    pub engine_id: usize,
+    pub engine_id: Option<usize>,
     /// Lifetime identity of the assigned engine.
-    pub engine_uuid: Uuid,
+    pub engine_uuid: Option<Uuid>,
     /// Lifetime identity of the backend owning the execution.
     pub backend_uuid: Uuid,
+    /// Whether the query was served from the shared result cache.
+    pub cache_hit: bool,
     /// Native Arrow output schema, shared by the returned batches.
     pub schema: SchemaRef,
     /// Exclusive owner of the demand-driven batch iterator.
@@ -258,11 +274,14 @@ pub struct QueryIdentity {
     /// Unique identity of the submitted query.
     pub query_id: String,
     /// Zero-based engine position within the backend pool.
-    pub engine_id: usize,
+    pub engine_id: Option<usize>,
     /// Engine UUID, stable for the lifetime of that engine instance.
-    pub engine_uuid: Uuid,
+    pub engine_uuid: Option<Uuid>,
     /// Backend UUID, stable for the lifetime of that backend instance.
     pub backend_uuid: Uuid,
+    /// Whether execution was satisfied by a cached result without an engine.
+    #[serde(default)]
+    pub cache_hit: bool,
 }
 
 /// Output schema obtained by planning without executing the batch iterator.
@@ -281,6 +300,7 @@ impl QueryBatches {
             engine_id: self.engine_id,
             engine_uuid: self.engine_uuid,
             backend_uuid: self.backend_uuid,
+            cache_hit: self.cache_hit,
         }
     }
 }

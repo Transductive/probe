@@ -217,7 +217,7 @@ export default function QueryInspector({
               <div>
                 <dt>Engine</dt>
                 <dd title={activity.engine_uuid ?? undefined}>
-                  {activity.engine_id === null
+                  {activity.cache_hit ? "Result Cache" : activity.engine_id === null
                     ? "Unassigned"
                     : engineName(activity.engine_id)}
                   {activity.engine_uuid && <small className="mono muted"> · {activity.engine_uuid.slice(0, 8)}</small>}

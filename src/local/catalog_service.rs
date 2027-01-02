@@ -36,23 +36,31 @@ impl CatalogService for LocalBackend {
 
     async fn add_catalog(&self, config: CatalogConfig) -> ServiceResult<CatalogSummary> {
         let catalogs = self.pool.catalogs();
-        catalogs
+        let result = catalogs
             .write_admin(|permit| async move {
                 catalogs.add(config, permit).await.map_err(catalog_error)
             })
-            .await
+            .await;
+        if result.is_ok() {
+            self.invalidate_query_cache();
+        }
+        result
     }
 
     async fn remove_catalog(&self, catalog: &str) -> ServiceResult<()> {
         let catalogs = self.pool.catalogs();
-        catalogs
+        let result = catalogs
             .write_admin(|permit| async move {
                 catalogs
                     .remove(catalog, permit)
                     .await
                     .map_err(catalog_error)
             })
-            .await
+            .await;
+        if result.is_ok() {
+            self.invalidate_query_cache();
+        }
+        result
     }
 
     async fn databases(&self, catalog: &str) -> ServiceResult<Vec<String>> {
@@ -79,7 +87,8 @@ impl CatalogService for LocalBackend {
     async fn add_database(&self, catalog: &str, request: CreateDatabase) -> ServiceResult<()> {
         validate_name(&request.name).map_err(catalog_error)?;
         let namespace = NamespaceIdent::new(request.name);
-        self.pool
+        let result = self
+            .pool
             .catalogs()
             .write_admin(|permit| async move {
                 let _permit = permit;
@@ -95,7 +104,11 @@ impl CatalogService for LocalBackend {
                     .map(|_| ())
                     .map_err(catalog_error)
             })
-            .await
+            .await;
+        if result.is_ok() {
+            self.invalidate_query_cache();
+        }
+        result
     }
 
     async fn tables(&self, catalog: &str, database: &str) -> ServiceResult<Vec<String>> {
@@ -126,7 +139,8 @@ impl CatalogService for LocalBackend {
         database: &str,
         request: TableRequest,
     ) -> ServiceResult<String> {
-        self.pool
+        let result = self
+            .pool
             .catalogs()
             .write_admin(|permit| async move {
                 let _permit = permit;
@@ -183,7 +197,11 @@ impl CatalogService for LocalBackend {
                 .map_err(catalog_error)?;
                 Ok(table.identifier().name().to_owned())
             })
-            .await
+            .await;
+        if result.is_ok() {
+            self.invalidate_query_cache();
+        }
+        result
     }
 }
 

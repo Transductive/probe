@@ -1281,6 +1281,151 @@ async fn app(policy: Policy) -> Arc<LocalBackend> {
     configured_app(3, policy, AdmissionConfig::default()).await
 }
 
+async fn cached_app(config: super::QueryCacheConfig) -> Arc<LocalBackend> {
+    let budget = crate::limits::ResultBudget::new(Default::default()).unwrap();
+    let cache = super::query_cache::QueryCache::new(config, &budget)
+        .await
+        .unwrap();
+    Arc::new(LocalBackend::with_pool_cache(
+        EnginePool::new(
+            uuid::Uuid::new_v4(),
+            1,
+            Policy::RoundRobin,
+            Catalogs::load(Default::default()).unwrap(),
+            DataFusionConfig::default(),
+            AdmissionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
+        Cursors::new(Duration::from_secs(60), 16),
+        2,
+        1024 * 1024,
+        budget,
+        cache,
+    ))
+}
+
+#[tokio::test]
+async fn exact_query_cache_is_shared_across_transports_and_bypass_preserves_entry() {
+    let app = cached_app(Default::default()).await;
+    let router = test_router(app.clone());
+    let sql = "SELECT 42 AS n";
+    // No TTL means a miss executes but never fills the cache.
+    for _ in 0..2 {
+        let response = post(&router, "/v1/query", query(sql)).await;
+        assert_eq!(response.headers()["x-probe-cache-hit"], "false");
+        body(response).await;
+    }
+    let mut submitted = query(sql);
+    submitted["cache"] = json!({"ttl_seconds": 5});
+    let response = post(&router, "/v1/query", submitted).await;
+    let source_id = response.headers()["x-probe-query-id"].clone();
+    assert_eq!(response.headers()["x-probe-cache-hit"], "false");
+    body(response).await;
+    let before = app.pool.status().workload.unwrap().counters.submitted;
+    let response = post(&router, "/v1/query", query(sql)).await;
+    assert_eq!(response.headers()["x-probe-cache-hit"], "true");
+    assert_ne!(response.headers()["x-probe-query-id"], source_id);
+    assert!(response.headers().get("x-probe-engine-id").is_none());
+    let result: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(result["engine_id"], Value::Null);
+    assert_eq!(result["cache_hit"], true);
+    assert_eq!(result["rows"], json!([{"n":42}]));
+    assert_eq!(
+        app.pool.status().workload.unwrap().counters.submitted,
+        before
+    );
+    let gql = post(&router, "/graphql", json!({"query": "{ sql(catalog: \"local\", database: \"public\", sql: \"SELECT 42 AS n\") { cacheHit engineId rows } }"})).await;
+    let result: Value = serde_json::from_slice(&body(gql).await).unwrap();
+    assert_eq!(result["data"]["sql"]["cacheHit"], true, "{result}");
+    assert_eq!(result["data"]["sql"]["engineId"], Value::Null);
+    let flight = Flight::new(app.clone());
+    let info = flight
+        .get_flight_info(tonic::Request::new(FlightDescriptor::new_cmd(
+            query(sql).to_string(),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(info.metadata().get("x-probe-cache-hit").unwrap(), "true");
+    let ticket = info.into_inner().endpoint[0].ticket.clone().unwrap();
+    let stream = flight.do_get(tonic::Request::new(ticket)).await.unwrap();
+    assert_eq!(stream.metadata().get("x-probe-cache-hit").unwrap(), "true");
+    let batches: Vec<_> = FlightRecordBatchStream::new_from_flight_data(
+        stream.into_inner().map_err(FlightError::from),
+    )
+    .try_collect()
+    .await
+    .unwrap();
+    assert_eq!(
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        1
+    );
+    let mut bypass = query(sql);
+    bypass["cache"] = json!({"bypass":true, "ttl_seconds":5});
+    let response = post(&router, "/v1/query", bypass).await;
+    assert_eq!(response.headers()["x-probe-cache-hit"], "false");
+    body(response).await;
+    let response = post(&router, "/v1/query", query("SELECT 42  AS n")).await;
+    assert_eq!(response.headers()["x-probe-cache-hit"], "false");
+    body(response).await;
+    let response = post(&router, "/v1/query", query(sql)).await;
+    assert_eq!(response.headers()["x-probe-cache-hit"], "true");
+    body(response).await;
+}
+
+#[tokio::test]
+async fn cache_waits_for_cursor_completion_and_reaps_expired_results() {
+    let app = cached_app(Default::default()).await;
+    let router = test_router(app.clone());
+    let sql = "SELECT n FROM generate_series(1, 10) AS t(n)";
+    let mut submitted = query(sql);
+    submitted["cache"] = json!({"ttl_seconds":1});
+    let response = post(&router, "/v1/query", submitted).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let ticket: Value = serde_json::from_slice(&body(response).await).unwrap();
+    assert_eq!(app.query_cache.as_ref().unwrap().snapshot()["inserted"], 0);
+    let response = get(&router, ticket["cursor_url"].as_str().unwrap()).await;
+    let original = body(response).await;
+    assert_eq!(app.query_cache.as_ref().unwrap().snapshot()["inserted"], 1);
+    let cached = post(&router, "/v1/query", query(sql)).await;
+    assert_eq!(cached.status(), StatusCode::ACCEPTED);
+    assert_eq!(cached.headers()["x-probe-cache-hit"], "true");
+    let ticket: Value = serde_json::from_slice(&body(cached).await).unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    app.maintain();
+    assert_eq!(app.query_cache.as_ref().unwrap().snapshot()["expired"], 1);
+    let replay = get(&router, ticket["cursor_url"].as_str().unwrap()).await;
+    assert_eq!(replay.headers()["x-probe-cache-hit"], "true");
+    assert_eq!(body(replay).await, original);
+    let response = post(&router, "/v1/query", query(sql)).await;
+    assert_eq!(response.headers()["x-probe-cache-hit"], "false");
+    let ticket: Value = serde_json::from_slice(&body(response).await).unwrap();
+    body(get(&router, ticket["cursor_url"].as_str().unwrap()).await).await;
+}
+
+#[tokio::test]
+async fn oversized_cache_capture_does_not_fail_the_query() {
+    let app = cached_app(super::QueryCacheConfig {
+        max_entry_bytes: 512,
+        ..Default::default()
+    })
+    .await;
+    let router = test_router(app.clone());
+    let sql = "SELECT repeat('x', 2048) AS payload";
+    let mut submitted = query(sql);
+    submitted["cache"] = json!({"ttl_seconds":5});
+    let response = post(&router, "/v1/query", submitted).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    body(response).await;
+    assert_eq!(app.query_cache.as_ref().unwrap().snapshot()["inserted"], 0);
+    let response = post(&router, "/v1/query", query(sql)).await;
+    assert_eq!(response.headers()["x-probe-cache-hit"], "false");
+    body(response).await;
+}
+
 async fn configured_app(
     size: usize,
     policy: Policy,

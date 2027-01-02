@@ -11,6 +11,7 @@ export type QueryStatus =
 
 export interface QueryActivity {
   metadata_only?: boolean;
+  cache_hit?: boolean;
   id: string;
   transport: string;
   catalog: string;
@@ -213,6 +214,7 @@ export interface AdminSnapshot {
   resources?: BackendResourceLoad | null;
   pending_cursors: number;
   catalog_writes_in_flight?: number;
+  query_cache?: { enabled: false } | { enabled: true; memory_bytes: number; memory_limit_bytes: number; disk_limit_bytes: number; hits: number; misses: number; bypasses: number; tracked_entries: number };
   workload?: { counters: { submitted: number; ingress_query_rejected?: number; ingress_cursor_rejected?: number; ingress_other_rejected?: number; catalog_busy_rejected?: number; catalog_unavailable_rejected?: number }; metadata?: { submitted: number; active: number; queued: number; capacity_rejected: number; unavailable_rejected: number } } | null;
   result_memory?: {
     reserved_bytes: number;

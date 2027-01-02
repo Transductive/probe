@@ -1282,6 +1282,18 @@ impl EnginePool {
         self.activity.cancel(id)
     }
 
+    pub(super) fn begin_cached_query(
+        &self,
+        call: crate::contract::QueryCall,
+    ) -> Result<(super::activity::QueryTrace, Uuid, CancellationToken)> {
+        if self.is_draining() {
+            return Err(AdmissionRejected::Draining.into());
+        }
+        let trace = self.activity.begin_cached(self.uuid, call);
+        trace.status(QueryStatus::Streaming);
+        Ok((trace, self.uuid, self.cancel_queries.clone()))
+    }
+
     fn admission_load(&self, engines: &[EngineLoad]) -> AdmissionLoad {
         let (saturated_engines, sampling_engines) =
             engines.iter().fold((0, 0), |(saturated, sampling), load| {
@@ -1708,9 +1720,10 @@ impl EnginePool {
         trace.assign(lease.engine.id, lease.engine.uuid);
         let identity = QueryIdentity {
             query_id: trace.id(),
-            engine_id: lease.engine.id,
-            engine_uuid: lease.engine.uuid,
+            engine_id: Some(lease.engine.id),
+            engine_uuid: Some(lease.engine.uuid),
             backend_uuid: self.uuid,
+            cache_hit: false,
         };
         let storage_cancellation = CancellationToken::new();
         let _cancel_storage_on_exit = storage_cancellation.clone().drop_guard();

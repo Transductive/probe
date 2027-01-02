@@ -76,9 +76,10 @@ pub(super) fn json_columns(schema: &SchemaRef) -> Vec<Column> {
 #[derive(Serialize, SimpleObject)]
 pub(super) struct ResultEnvelope {
     query_id: String,
-    engine_id: usize,
-    engine_uuid: String,
+    engine_id: Option<usize>,
+    engine_uuid: Option<String>,
     backend_uuid: String,
+    cache_hit: bool,
     columns: Vec<Column>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rows: Option<Vec<async_graphql::Json<Value>>>,
@@ -215,8 +216,9 @@ impl ResultEnvelope {
         Self {
             query_id: batches.query_id.clone(),
             engine_id: batches.engine_id,
-            engine_uuid: batches.engine_uuid.to_string(),
+            engine_uuid: batches.engine_uuid.map(|id| id.to_string()),
             backend_uuid: batches.backend_uuid.to_string(),
+            cache_hit: batches.cache_hit,
             columns: json_columns(&batches.schema),
             rows: include_rows.then(Vec::new),
             cursor_url: None,
@@ -234,8 +236,9 @@ impl ResultEnvelope {
         Self {
             query_id: description.identity.query_id,
             engine_id: description.identity.engine_id,
-            engine_uuid: description.identity.engine_uuid.to_string(),
+            engine_uuid: description.identity.engine_uuid.map(|id| id.to_string()),
             backend_uuid: description.identity.backend_uuid.to_string(),
+            cache_hit: description.identity.cache_hit,
             columns: json_columns(&description.schema),
             rows: None,
             cursor_url: None,
@@ -297,8 +300,9 @@ impl ResultEnvelope {
             Self {
                 query_id: cursor.identity.query_id,
                 engine_id: cursor.identity.engine_id,
-                engine_uuid: cursor.identity.engine_uuid.to_string(),
+                engine_uuid: cursor.identity.engine_uuid.map(|id| id.to_string()),
                 backend_uuid: cursor.identity.backend_uuid.to_string(),
+                cache_hit: cursor.identity.cache_hit,
                 columns,
                 rows: None,
                 cursor_url: Some(format!("/v1/cursors/{path_token}?format={format}")),

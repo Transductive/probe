@@ -231,6 +231,40 @@ def verify_subscription():
         socket.close()
 
 
+def verify_cache():
+    # A unique exact SQL key keeps repeat smoke runs independent of live TTLs.
+    sql = FILTERED + f" /* cache smoke {uuid.uuid4().hex} */"
+    endpoint = f"{PROBE}/v1/query"
+    with request(endpoint, query(sql, response_type="arrow", cache={"ttl_seconds": 300})) as response:
+        check(response.status == 202 and response.headers["x-probe-cache-hit"] == "false", "Initial scan must execute live")
+        original = json.load(response)
+    with request(f"{PROBE}{original['cursor_url']}") as response:
+        check_rows((batch.to_pylist() for batch in pa.ipc.open_stream(response)), "HTTP cache population")
+
+    # Reuse the completed IPC entry across protocol boundaries without engine admission.
+    before = read_json(f"{PROBE}/engines")["workload"]["counters"]["submitted"]
+    descriptor = flight.FlightDescriptor.for_command(json.dumps(query(sql)).encode())
+    options = flight.FlightCallOptions(timeout=30)
+    with flight.FlightClient("grpc://probe:50051") as client:
+        info = client.get_flight_info(descriptor, options)
+        reader = client.do_get(info.endpoints[0].ticket, options)
+        check_rows((chunk.data.to_pylist() for chunk in reader), "Arrow Flight cache replay")
+    after = read_json(f"{PROBE}/engines")["workload"]["counters"]["submitted"]
+    check(before == after, "Cache replay entered the engine pool")
+
+    with request(endpoint, query(sql, response_type="arrow", cache={"bypass": True})) as response:
+        check(response.headers["x-probe-cache-hit"] == "false", "Explicit bypass must execute live")
+        bypassed = json.load(response)
+    with request(f"{PROBE}{bypassed['cursor_url']}") as response:
+        check_rows((batch.to_pylist() for batch in pa.ipc.open_stream(response)), "HTTP cache bypass")
+    with request(endpoint, query(sql, response_type="arrow")) as response:
+        check(response.headers["x-probe-cache-hit"] == "true", "Bypass must preserve the cached result")
+        cached = json.load(response)
+        check(cached["query_id"] != original["query_id"] and cached["engine_id"] is None, "Cache hit must have a new identity without an engine")
+    with request(f"{PROBE}{cached['cursor_url']}") as response:
+        check_rows((batch.to_pylist() for batch in pa.ipc.open_stream(response)), "HTTP cache replay")
+
+
 def verify_pruning():
     # Remove only the cold data object in this disposable fixture. A scan that
     # actually opens it will fail while the hot partition remains readable.
@@ -262,6 +296,7 @@ def verify():
     verify_http()
     verify_flight()
     verify_subscription()
+    verify_cache()
     verify_pruning()
     limited = read_json(f"{PROBE}/v1/query", query(FILTERED + " LIMIT 1"))
     check(len(limited["rows"]) == 1 and limited["rows"][0]["region"] == "hot" and limited["rows"][0]["id"] in EXPECTED, "Pushed-down Iceberg limit returned incorrect records")

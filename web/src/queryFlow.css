@@ -884,3 +884,11 @@
     transition: none;
   }
 }
+.tree-cache-replay {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  font-size: 12px;
+  border-top: 1px solid var(--line);
+}

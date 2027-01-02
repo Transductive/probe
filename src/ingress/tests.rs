@@ -92,9 +92,10 @@ impl QueryService for TestBackend {
                 .map_or_else(schema, RecordBatch::schema),
             identity: QueryIdentity {
                 query_id: "remote-query-42".to_owned(),
-                engine_id: 0,
-                engine_uuid: ENGINE_UUID,
+                engine_id: Some(0),
+                engine_uuid: Some(ENGINE_UUID),
                 backend_uuid: BACKEND_UUID,
+                cache_hit: false,
             },
         })
     }
@@ -112,9 +113,10 @@ impl QueryService for TestBackend {
         let schema = batch.schema();
         Ok(QueryBatches {
             query_id: "remote-query-42".to_owned(),
-            engine_id: 0,
-            engine_uuid: ENGINE_UUID,
+            engine_id: Some(0),
+            engine_uuid: Some(ENGINE_UUID),
             backend_uuid: BACKEND_UUID,
+            cache_hit: false,
             schema,
             source: Box::new(TestBatches {
                 batch: Some(batch),
@@ -128,9 +130,10 @@ impl QueryService for TestBackend {
             schema: schema(),
             identity: QueryIdentity {
                 query_id: "remote-schema-42".to_owned(),
-                engine_id: 0,
-                engine_uuid: ENGINE_UUID,
+                engine_id: Some(0),
+                engine_uuid: Some(ENGINE_UUID),
                 backend_uuid: BACKEND_UUID,
+                cache_hit: false,
             },
         })
     }

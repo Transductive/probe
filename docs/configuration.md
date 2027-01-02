@@ -93,6 +93,19 @@ for the `PROBE_MONITOR_*` settings.
 | `PROBE_MAX_CURSOR_BYTES` | `67108864` | Maximum retained Arrow memory per cursor preview |
 | `PROBE_MAX_ENCODED_BYTES` | `67108864` | Maximum encoded result chunk or response per encoder |
 
+## Query Result Cache
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `PROBE_QUERY_CACHE_MEMORY_BYTES` | `67108864` | Foyer memory tier capacity. Zero disables query-result caching |
+| `PROBE_QUERY_CACHE_DISK_BYTES` | `0` | Foyer disk tier capacity. Zero uses memory only |
+| `PROBE_QUERY_CACHE_DIR` | unset (Compose uses `/var/lib/probe/query-cache`) | Exclusive writable directory per backend, required when disk caching is enabled |
+| `PROBE_QUERY_CACHE_MAX_ENTRY_BYTES` | `8388608` | Maximum complete Arrow IPC result size |
+| `PROBE_QUERY_CACHE_MAX_ENTRIES` | `4096` | Maximum entries in the TTL index |
+| `PROBE_QUERY_CACHE_MAX_TTL_SECONDS` | `3600` | Maximum TTL a client may request |
+
+Foyer's disk tier uses a dedicated cache file and reuses bounded storage blocks. Entries are considered expired on backend restart. Cache capacity is separate from DataFusion spill capacity and the shared result budget, which also bounds in-progress cache captures and retained replay bytes. The disk capacity must fit at least three blocks sized for the maximum cacheable entry.
+
 ## Requests and Subscriptions
 
 | Environment variable | Default | Purpose |

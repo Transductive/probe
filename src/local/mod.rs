@@ -22,6 +22,7 @@ mod engine;
 mod engine_config;
 mod engine_runtime;
 mod profile;
+mod query_cache;
 mod query_tracing;
 mod results;
 mod storage_io;
@@ -55,10 +56,12 @@ pub use engine::{
     AdmissionConfig, EngineResources, Policy, QueryLimits, SaturationPolicy, SpillConfig,
 };
 pub use engine_config::DataFusionConfig;
+pub use query_cache::QueryCacheConfig;
 pub use storage_io::StorageIoConfig;
 
 use catalog::Catalogs;
 use engine::{AdmissionRejected, EnginePool, QueryStopped};
+use query_cache::{CacheCapture, Lookup, QueryCache};
 use results::{Batches, Cursors, Preview};
 
 /// Boot-time configuration for the in-process backend.
@@ -85,6 +88,8 @@ pub struct LocalConfig {
     pub inline_bytes: usize,
     /// Shared batch, cursor, and encoding memory limits.
     pub result_limits: ResultLimits,
+    /// Shared exact-query result cache capacity and TTL settings.
+    pub query_cache: QueryCacheConfig,
     /// Completed query inspector history retention.
     pub history: HistoryConfig,
 }
@@ -106,7 +111,7 @@ pub struct LocalConfig {
 ///     ingress::{AdminConfig, Ingress},
 ///     limits::ResultLimits,
 ///     local::{AdmissionConfig, CatalogPaths, DataFusionConfig, HistoryConfig,
-///             LocalBackend, LocalConfig, Policy},
+///             LocalBackend, LocalConfig, Policy, QueryCacheConfig},
 /// };
 ///
 /// # async fn example() -> anyhow::Result<()> {
@@ -122,6 +127,7 @@ pub struct LocalConfig {
 ///     inline_rows: 100,
 ///     inline_bytes: 1024 * 1024,
 ///     result_limits: ResultLimits::default(),
+///     query_cache: QueryCacheConfig::default(),
 ///     history: HistoryConfig::default(),
 /// }).await?);
 ///
@@ -139,6 +145,7 @@ pub struct LocalBackend {
     inline_rows: usize,
     inline_bytes: usize,
     result_budget: Arc<ResultBudget>,
+    query_cache: Option<Arc<QueryCache>>,
     snapshots: watch::Receiver<Arc<str>>,
     _sampler: AbortOnDropHandle<()>,
 }
@@ -156,7 +163,8 @@ impl LocalBackend {
             "cursor TTL and capacity must be positive"
         );
         let budget = ResultBudget::new(config.result_limits)?;
-        Ok(Self::with_pool_budget(
+        let query_cache = QueryCache::new(config.query_cache, &budget).await?;
+        Ok(Self::with_pool_cache(
             EnginePool::new_with_history(
                 config.backend_uuid,
                 config.engine_count,
@@ -171,6 +179,7 @@ impl LocalBackend {
             config.inline_rows,
             config.inline_bytes,
             budget,
+            query_cache,
         ))
     }
 
@@ -190,6 +199,7 @@ impl LocalBackend {
         )
     }
 
+    #[cfg(test)]
     fn with_pool_budget(
         pool: EnginePool,
         cursors: Cursors,
@@ -197,15 +207,34 @@ impl LocalBackend {
         inline_bytes: usize,
         result_budget: Arc<ResultBudget>,
     ) -> Self {
+        Self::with_pool_cache(
+            pool,
+            cursors,
+            inline_rows,
+            inline_bytes,
+            result_budget,
+            None,
+        )
+    }
+
+    fn with_pool_cache(
+        pool: EnginePool,
+        cursors: Cursors,
+        inline_rows: usize,
+        inline_bytes: usize,
+        result_budget: Arc<ResultBudget>,
+        query_cache: Option<Arc<QueryCache>>,
+    ) -> Self {
         let pool = Arc::new(pool);
         let cursors = Arc::new(cursors);
         let (publisher, snapshots) = watch::channel(Arc::<str>::from(
-            admin::snapshot(&pool, &cursors, &result_budget).to_string(),
+            admin::snapshot(&pool, &cursors, &result_budget, query_cache.as_deref()).to_string(),
         ));
         let sampler = AbortOnDropHandle::new(tokio::spawn({
             let pool = pool.clone();
             let cursors = cursors.clone();
             let result_budget = result_budget.clone();
+            let query_cache = query_cache.clone();
             async move {
                 let mut interval = tokio::time::interval(Duration::from_millis(250));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -214,6 +243,7 @@ impl LocalBackend {
                     tokio::select! {
                         _ = interval.tick() => {
                             cursors.expire();
+                            if let Some(cache) = &query_cache { cache.reap(); }
                             pool.sample_resources();
                         }
                         _ = pool.snapshot_changed() => {}
@@ -225,7 +255,8 @@ impl LocalBackend {
                     }
                     tokio::time::sleep_until(last + Duration::from_millis(100)).await;
                     publisher.send_replace(Arc::<str>::from(
-                        admin::snapshot(&pool, &cursors, &result_budget).to_string(),
+                        admin::snapshot(&pool, &cursors, &result_budget, query_cache.as_deref())
+                            .to_string(),
                     ));
                     last = tokio::time::Instant::now();
                 }
@@ -237,6 +268,7 @@ impl LocalBackend {
             inline_rows,
             inline_bytes,
             result_budget,
+            query_cache,
             snapshots,
             _sampler: sampler,
         }
@@ -251,6 +283,9 @@ impl LocalBackend {
     /// The backend also performs this maintenance automatically.
     pub fn maintain(&self) {
         self.cursors.expire();
+        if let Some(cache) = &self.query_cache {
+            cache.reap();
+        }
         self.pool.sample_resources();
     }
 
@@ -282,11 +317,42 @@ impl LocalBackend {
     }
 
     async fn execute(&self, call: QueryCall) -> ServiceResult<Batches> {
-        self.pool
+        let capture_ticket = if let Some(cache) = &self.query_cache {
+            match cache.lookup(&call.request, &self.result_budget).await? {
+                Lookup::Hit(reader) => {
+                    let (trace, backend_uuid, shutdown) = self
+                        .pool
+                        .begin_cached_query(call)
+                        .map_err(|error| query_error(error, ErrorKind::InvalidArgument))?;
+                    return Ok(Batches::cached(
+                        reader,
+                        trace,
+                        backend_uuid,
+                        shutdown,
+                        self.result_budget.clone(),
+                    ));
+                }
+                Lookup::Miss(ticket) => Some((cache.clone(), ticket)),
+                Lookup::Bypass => None,
+            }
+        } else {
+            None
+        };
+        let stream = self
+            .pool
             .execute(call.request, call.origin.as_str(), call.client)
             .await
-            .map(|stream| Batches::new(stream, self.result_budget.clone()))
-            .map_err(|error| query_error(error, ErrorKind::InvalidArgument))
+            .map_err(|error| query_error(error, ErrorKind::InvalidArgument))?;
+        let capture = capture_ticket.and_then(|(cache, ticket)| {
+            CacheCapture::new(cache, ticket, &stream.schema(), self.result_budget.clone())
+        });
+        Ok(Batches::new(stream, self.result_budget.clone()).with_capture(capture))
+    }
+
+    fn invalidate_query_cache(&self) {
+        if let Some(cache) = &self.query_cache {
+            cache.invalidate();
+        }
     }
 
     fn query_batches(&self, batches: Batches) -> QueryBatches {
@@ -382,12 +448,14 @@ struct LocalBatchSource {
 
 impl LocalBatchSource {
     fn build(batches: Batches, cursors: Arc<Cursors>) -> QueryBatches {
+        let identity = batches.identity();
         QueryBatches {
             schema: batches.schema(),
-            query_id: batches.query_id().to_owned(),
-            engine_id: batches.engine_id(),
-            engine_uuid: batches.engine_uuid(),
-            backend_uuid: batches.backend_uuid(),
+            query_id: identity.query_id,
+            engine_id: identity.engine_id,
+            engine_uuid: identity.engine_uuid,
+            backend_uuid: identity.backend_uuid,
+            cache_hit: identity.cache_hit,
             source: Box::new(Self { batches, cursors }),
         }
     }

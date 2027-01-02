@@ -205,11 +205,24 @@ fn with_query_metadata<T>(
     identity: &QueryIdentity,
 ) -> Result<Response<T>, Status> {
     for (name, value) in [
-        ("x-probe-query-id", identity.query_id.clone()),
-        ("x-probe-engine-id", identity.engine_id.to_string()),
-        ("x-probe-engine-uuid", identity.engine_uuid.to_string()),
-        ("x-probe-backend-uuid", identity.backend_uuid.to_string()),
+        ("x-probe-query-id", Some(identity.query_id.clone())),
+        (
+            "x-probe-engine-id",
+            identity.engine_id.map(|id| id.to_string()),
+        ),
+        (
+            "x-probe-engine-uuid",
+            identity.engine_uuid.map(|id| id.to_string()),
+        ),
+        (
+            "x-probe-backend-uuid",
+            Some(identity.backend_uuid.to_string()),
+        ),
+        ("x-probe-cache-hit", Some(identity.cache_hit.to_string())),
     ] {
+        let Some(value) = value else {
+            continue;
+        };
         response.metadata_mut().insert(
             name,
             value

@@ -196,6 +196,7 @@ pub struct QueryActivity {
     backend_uuid: Uuid,
     transport: &'static str,
     metadata_only: bool,
+    cache_hit: bool,
     catalog: String,
     database: String,
     status: QueryStatus,
@@ -403,11 +404,49 @@ impl ActivityLog {
         catalog: &str,
         database: &str,
         sql: &str,
+        client: QueryClient,
+    ) -> QueryTrace {
+        self.begin_query(
+            backend_uuid,
+            transport,
+            catalog,
+            database,
+            sql,
+            client,
+            false,
+        )
+    }
+
+    pub fn begin_cached(
+        self: &Arc<Self>,
+        backend_uuid: Uuid,
+        call: crate::contract::QueryCall,
+    ) -> QueryTrace {
+        self.begin_query(
+            backend_uuid,
+            call.origin.as_str(),
+            &call.request.catalog,
+            &call.request.database,
+            &call.request.sql,
+            call.client,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_query(
+        self: &Arc<Self>,
+        backend_uuid: Uuid,
+        transport: &'static str,
+        catalog: &str,
+        database: &str,
+        sql: &str,
         mut client: QueryClient,
+        cache_hit: bool,
     ) -> QueryTrace {
         let now = now_ms();
         let metadata_only = transport.ends_with("_schema");
-        if !metadata_only {
+        if !metadata_only && !cache_hit {
             let bucket = crate::contract::stable_fingerprint(&[catalog, database, sql.trim()])
                 as usize
                 % self.query_mix.len();
@@ -427,6 +466,7 @@ impl ActivityLog {
                 KeyValue::new("probe.query.id", id.clone()),
                 KeyValue::new("probe.backend.uuid", backend_uuid.to_string()),
                 KeyValue::new("probe.transport", transport),
+                KeyValue::new("probe.query.cache_hit", cache_hit),
                 KeyValue::new(
                     "probe.catalog",
                     catalog.chars().take(128).collect::<String>(),
@@ -446,6 +486,7 @@ impl ActivityLog {
             backend_uuid,
             transport: transport.strip_suffix("_schema").unwrap_or(transport),
             metadata_only,
+            cache_hit,
             catalog: catalog.chars().take(128).collect(),
             database: database.chars().take(128).collect(),
             status: QueryStatus::Received,
@@ -480,7 +521,7 @@ impl ActivityLog {
             .lock()
             .unwrap()
             .insert(id, Arc::downgrade(&entry));
-        if !metadata_only {
+        if !metadata_only && !cache_hit {
             self.submitted.fetch_add(1, Ordering::Relaxed);
         }
         self.state(&entry.lock().unwrap());
@@ -754,8 +795,10 @@ impl QueryTrace {
         entry.rows += rows;
         entry.batches += 1;
         entry.updated_at_ms = now_ms();
-        self.log.rows.fetch_add(rows, Ordering::Relaxed);
-        self.log.batches.fetch_add(1, Ordering::Relaxed);
+        if !entry.cache_hit {
+            self.log.rows.fetch_add(rows, Ordering::Relaxed);
+            self.log.batches.fetch_add(1, Ordering::Relaxed);
+        }
         if self.progress.record(rows, 1)
             && let Some((rows, batches)) = self.progress.take()
         {
@@ -798,7 +841,7 @@ impl QueryTrace {
             _ => &self.log.cancelled,
         };
         let mut entry = self.entry.lock().unwrap();
-        if !entry.metadata_only {
+        if !entry.metadata_only && !entry.cache_hit {
             counter.fetch_add(1, Ordering::Relaxed);
         }
         if let Some((rows, batches)) = self.progress.take() {

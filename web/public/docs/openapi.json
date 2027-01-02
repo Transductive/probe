@@ -45,7 +45,8 @@
                 "schema": { "type": "integer", "minimum": 0 }
               },
               "X-Probe-Engine-UUID": { "$ref": "#/components/headers/EngineUuid" },
-              "X-Probe-Backend-UUID": { "$ref": "#/components/headers/BackendUuid" }
+              "X-Probe-Backend-UUID": { "$ref": "#/components/headers/BackendUuid" },
+              "X-Probe-Cache-Hit": { "schema": { "type": "boolean" } }
             },
             "content": {
               "application/json": {
@@ -66,7 +67,8 @@
               "X-Probe-Query-Id": { "schema": { "type": "string", "format": "uuid" } },
               "X-Probe-Engine-Id": { "schema": { "type": "integer", "minimum": 0 } },
               "X-Probe-Engine-UUID": { "$ref": "#/components/headers/EngineUuid" },
-              "X-Probe-Backend-UUID": { "$ref": "#/components/headers/BackendUuid" }
+              "X-Probe-Backend-UUID": { "$ref": "#/components/headers/BackendUuid" },
+              "X-Probe-Cache-Hit": { "schema": { "type": "boolean" } }
             },
             "content": {
               "application/json": {
@@ -123,7 +125,8 @@
               "X-Probe-Query-Id": { "schema": { "type": "string", "format": "uuid" } },
               "X-Probe-Engine-Id": { "schema": { "type": "integer", "minimum": 0 } },
               "X-Probe-Engine-UUID": { "$ref": "#/components/headers/EngineUuid" },
-              "X-Probe-Backend-UUID": { "$ref": "#/components/headers/BackendUuid" }
+              "X-Probe-Backend-UUID": { "$ref": "#/components/headers/BackendUuid" },
+              "X-Probe-Cache-Hit": { "schema": { "type": "boolean" } }
             },
             "content": {
               "application/x-ndjson": {
@@ -844,6 +847,14 @@
           "catalog": { "type": "string", "example": "local" },
           "database": { "type": "string", "example": "public" },
           "sql": { "type": "string", "example": "SELECT 42 AS answer" },
+          "cache": {
+            "type": "object",
+            "description": "Exact query-result caching within the selected catalog and database. Existing unexpired results are reused by default. A TTL populates on a miss; bypass skips both lookup and insertion.",
+            "properties": {
+              "ttl_seconds": { "type": "integer", "minimum": 1, "example": 300 },
+              "bypass": { "type": "boolean", "default": false }
+            }
+          },
           "stream": {
             "type": "boolean",
             "default": false,
@@ -870,12 +881,13 @@
       },
       "InlineResult": {
         "type": "object",
-        "required": ["query_id", "engine_id", "engine_uuid", "backend_uuid", "columns", "rows"],
+        "required": ["query_id", "engine_id", "engine_uuid", "backend_uuid", "cache_hit", "columns", "rows"],
         "properties": {
           "query_id": { "type": "string", "format": "uuid" },
-          "engine_id": { "type": "integer" },
-          "engine_uuid": { "type": "string", "format": "uuid" },
+          "engine_id": { "type": ["integer", "null"] },
+          "engine_uuid": { "type": ["string", "null"], "format": "uuid" },
           "backend_uuid": { "type": "string", "format": "uuid" },
+          "cache_hit": { "type": "boolean" },
           "columns": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/Column" }
@@ -889,12 +901,13 @@
       },
       "CursorResult": {
         "type": "object",
-        "required": ["query_id", "engine_id", "engine_uuid", "backend_uuid", "columns", "cursor_url", "flight_ticket"],
+        "required": ["query_id", "engine_id", "engine_uuid", "backend_uuid", "cache_hit", "columns", "cursor_url", "flight_ticket"],
         "properties": {
           "query_id": { "type": "string", "format": "uuid" },
-          "engine_id": { "type": "integer" },
-          "engine_uuid": { "type": "string", "format": "uuid" },
+          "engine_id": { "type": ["integer", "null"] },
+          "engine_uuid": { "type": ["string", "null"], "format": "uuid" },
           "backend_uuid": { "type": "string", "format": "uuid" },
+          "cache_hit": { "type": "boolean" },
           "columns": {
             "type": "array",
             "items": { "$ref": "#/components/schemas/Column" }
@@ -1230,6 +1243,7 @@
         "properties": {
           "id": { "type": "string" },
           "metadata_only": { "type": "boolean", "description": "Schema planning operation with no record execution" },
+          "cache_hit": { "type": "boolean", "description": "Result replay that did not acquire an engine slot" },
           "transport": { "type": "string" },
           "catalog": { "type": "string" },
           "database": { "type": "string" },
@@ -1383,6 +1397,16 @@
               "traffic": { "$ref": "#/components/schemas/Traffic" },
               "pending_cursors": { "type": "integer" },
               "catalog_writes_in_flight": { "type": "integer" },
+              "query_cache": { "type": "object", "properties": {
+                "enabled": { "type": "boolean" }, "memory_bytes": { "type": "integer" },
+                "memory_limit_bytes": { "type": "integer" }, "disk_limit_bytes": { "type": "integer" },
+                "disk_read_bytes": { "type": "integer" }, "disk_write_bytes": { "type": "integer" },
+                "max_entry_bytes": { "type": "integer" }, "tracked_entries": { "type": "integer" },
+                "max_entries": { "type": "integer" }, "max_ttl_seconds": { "type": "integer" },
+                "hits": { "type": "integer" }, "misses": { "type": "integer" }, "bypasses": { "type": "integer" },
+                "inserted": { "type": "integer" }, "expired": { "type": "integer" },
+                "skipped": { "type": "integer" }, "evicted": { "type": "integer" }
+              } },
               "result_memory": { "type": "object", "properties": {
                 "reserved_bytes": { "type": "integer" }, "limit_bytes": { "type": "integer" },
                 "batch_limit_bytes": { "type": "integer" }, "cursor_limit_bytes": { "type": "integer" },

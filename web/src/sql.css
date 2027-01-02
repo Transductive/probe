@@ -96,7 +96,8 @@
   font-weight: 600;
 }
 
-.sql-select-field select {
+.sql-select-field select,
+.sql-select-field input {
   width: 100%;
   min-width: 0;
   background: #121922;
