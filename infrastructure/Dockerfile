@@ -31,6 +31,7 @@ RUN rustup component add rustfmt && cargo fmt --all --check
 
 FROM formatted AS test
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/work/target \
     cargo test --locked -j 2 && \
     cargo test --locked --no-default-features --lib -j 2 && \
@@ -39,11 +40,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM formatted AS lint
 RUN rustup component add clippy
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/work/target \
     cargo clippy --locked --all-targets --all-features -j 2 -- -D warnings
 
 FROM rust-source AS rust-docs
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/work/target \
     RUSTDOCFLAGS="-D warnings -D missing_docs" cargo doc --locked --no-deps --lib --all-features --document-private-items -j 2 && \
     cp -a target/doc /docs
@@ -67,6 +70,7 @@ FROM ${PROBE_BUILD_SOURCE} AS build
 ARG PROBE_BUILD_PROFILE=release
 ARG PROBE_BUILD_JOBS=4
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/work/target \
     cargo build --locked --profile "$PROBE_BUILD_PROFILE" -j "$PROBE_BUILD_JOBS" && \
     if [ "$PROBE_BUILD_PROFILE" = dev ]; then cp target/debug/probe /probe; else cp "target/$PROBE_BUILD_PROFILE/probe" /probe; fi

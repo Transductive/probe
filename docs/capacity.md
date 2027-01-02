@@ -78,7 +78,7 @@ The disk manager reports spill bytes and active spill files separately from RAM.
 
 Use `PROBE_SPILL_ENABLED`, `PROBE_SPILL_DIR`, `PROBE_POOL_SPILL_LIMIT_BYTES`, `PROBE_POOL_SPILL_THRESHOLD`, `PROBE_ENGINE_SPILL_LIMIT_BYTES`, and `PROBE_SPILL_MIN_FREE_BYTES` to configure DataFusion's temporary storage. The default pool budget is 100 GiB, capped at startup by filesystem availability minus 1 GiB of reserved free space. Probe divides the effective budget among the engines and applies any smaller explicit per-engine limit. Each engine receives its own spill directory inside the configured location (or the OS temporary directory).
 
-Before admitting a query, Probe sums the engines' current spill usage and applies the pool threshold (85% by default), as well as the filesystem free-space reserve. Saturation invokes the configured admission policy. Set the threshold to `1.0` to admit up to the full effective budget. The `resources.disk` object and `probe.backend.spill` metrics expose the native quota, admission limit, remaining headroom and available filesystem space. Existing queries continue under stock DataFusion's per-engine spill quotas, which are checked after writes.
+Before admitting a query, Probe sums the engines' current spill usage and applies the pool threshold (85% by default), as well as the filesystem free-space reserve. Saturation invokes the configured admission policy. Set the threshold to `1.0` to admit up to the full effective budget. The `resources.disk` object and `probe.backend.spill` metrics expose the native quota, admission limit, remaining headroom and available filesystem space. DataFusion 56 reserves bytes against its native per-engine quota before each spill write.
 
 ## Ingress and Storage Pressure
 

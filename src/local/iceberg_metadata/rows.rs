@@ -221,7 +221,7 @@ pub(super) fn history(
     })
 }
 
-/// Iceberg 0.11 does not expose reference iteration. Its public metadata serialization
+/// The pinned Iceberg Rust revision does not expose reference iteration. Its public metadata serialization
 /// is the only way to enumerate named branches and tags without a second catalog lookup.
 pub(super) fn refs(
     metadata: &TableMetadata,

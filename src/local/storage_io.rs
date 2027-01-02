@@ -231,12 +231,24 @@ impl StoragePool {
         engine: usize,
         circuit: Arc<CatalogCircuit>,
     ) -> Arc<dyn StorageFactory> {
+        self.scoped_factory(engine, circuit, None)
+    }
+
+    /// Bind request cancellation to storage instances, including native Iceberg
+    /// tasks that run outside the query's OpenTelemetry context.
+    pub(super) fn scoped_factory(
+        self: &Arc<Self>,
+        engine: usize,
+        circuit: Arc<CatalogCircuit>,
+        cancellation: Option<CancellationToken>,
+    ) -> Arc<dyn StorageFactory> {
         Arc::new(GuardedFactory {
             gate: Some(Arc::new(StorageGate {
                 pool: self.clone(),
                 engine,
                 circuit,
             })),
+            cancellation,
         })
     }
 }
@@ -376,6 +388,8 @@ impl StorageGate {
 struct GuardedFactory {
     #[serde(skip)]
     gate: Option<Arc<StorageGate>>,
+    #[serde(skip)]
+    cancellation: Option<CancellationToken>,
 }
 
 fn gate_missing() -> Error {
@@ -393,7 +407,7 @@ impl StorageFactory for GuardedFactory {
         Ok(Arc::new(GuardedStorage {
             inner,
             gate: Some(gate),
-            cancellation: None,
+            cancellation: self.cancellation.clone(),
         }))
     }
 }

@@ -176,10 +176,7 @@ pub(super) fn sample_caches(runtime: &RuntimeEnv) -> EngineStorageLoad {
     if let Some(statistics) = caches.get_file_statistic_cache() {
         let entries = statistics.list_entries();
         load.statistics_cache = CacheLoad {
-            bytes: entries
-                .values()
-                .map(|entry| entry.statistics_size_bytes as u64)
-                .sum(),
+            bytes: entries.values().map(|entry| entry.size_bytes as u64).sum(),
             limit_bytes: statistics.cache_limit() as u64,
             entries: entries.len() as u64,
         };

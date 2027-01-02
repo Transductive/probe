@@ -9,6 +9,7 @@ use datafusion::{
     arrow::{
         array::{
             BinaryBuilder, Int32Builder, Int64Builder, MapBuilder, StringBuilder, StructArray,
+            builder::MapFieldNames,
         },
         datatypes::{DataType, Field, Fields, TimeUnit},
     },
@@ -65,13 +66,14 @@ pub(super) fn bounds(values: &HashMap<i32, Datum>) -> Result<ScalarValue> {
 }
 
 pub(super) fn map_type(key: DataType, value: DataType) -> DataType {
+    let names = MapFieldNames::default();
     DataType::Map(
         Arc::new(Field::new(
-            "entries",
+            names.entry,
             DataType::Struct(
                 vec![
-                    Field::new("keys", key, false),
-                    Field::new("values", value, true),
+                    Field::new(names.key, key, false),
+                    Field::new(names.value, value, true),
                 ]
                 .into(),
             ),

@@ -4,6 +4,8 @@ Probe runs as a modular monolith by default. [The binary](../src/main.rs) wires 
 
 The ingress library builds without the `embedded` feature, which removes DataFusion and the Iceberg catalog SDKs from its dependency tree. The query port exchanges Arrow schemas and pull-based batch sources. Dropping a batch source is the cancellation boundary. Cursor claims are asynchronous and use a shared opaque token across HTTP and Flight.
 
+The embedded backend uses DataFusion 56 and Arrow 60. The matching Apache [DataFusion Iceberg connector](https://github.com/apache/datafusion-iceberg) and its Iceberg Rust dependency are pinned to exact upstream revisions until a compatible connector release is published. Probe uses the connector's native `IcebergDataSource` and supplies a single-partition file task iterator to keep manifest discovery bounded and preserve its configured storage concurrency. DataFusion continues to parallelize the rest of the query plan. Each request pins the native table with its catalog-vended storage configuration and binds cancellation to its storage factory, so Iceberg's background tasks also release I/O permits when a request ends.
+
 A standalone ingress can use a remote implementation of these ports. Its query adapter would select an execution replica for each new submission and keep the stream attached to it. Cursor tokens and query IDs need issuer affinity so a cursor that starts over HTTP can be claimed over Flight and the inspector can find the owning replica. A claimed cursor stays single-use. Each replica runs its own engine admission policy and catalog clients. The bundled binary supplies the in-process implementation.
 
 ## Developer Documentation

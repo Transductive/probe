@@ -23,20 +23,23 @@ use datafusion::{
     error::DataFusionError,
 };
 use futures::{StreamExt, TryStreamExt};
-use iceberg::{Catalog, CatalogBuilder, ErrorKind as IcebergErrorKind, NamespaceIdent, TableIdent};
+use iceberg::{
+    Catalog, CatalogBuilder, ErrorKind as IcebergErrorKind, NamespaceIdent, Runtime, TableIdent,
+    io::{FileIOBuilder, StorageFactory},
+};
 use iceberg_catalog_glue::GlueCatalogBuilder;
 use iceberg_catalog_rest::RestCatalogBuilder;
-use iceberg_datafusion::IcebergStaticTableProvider;
 use tokio::{
     runtime::Handle,
     sync::{Mutex, OnceCell, OwnedSemaphorePermit, Semaphore, TryAcquireError},
 };
-use tokio_util::task::AbortOnDropHandle;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use uuid::Uuid;
 
 use super::{
     catalog_circuit::{CatalogCircuit, CatalogCircuitConfig},
     iceberg_metadata::{MetadataProvider, Relation},
+    iceberg_source::BoundedIcebergTableProvider,
     storage_io::{StorageIoConfig, StoragePool},
 };
 use crate::contract::{
@@ -345,6 +348,7 @@ pub struct CatalogClients {
 pub(super) struct CatalogAccess {
     pub inner: Arc<dyn Catalog>,
     circuit: Arc<CatalogCircuit>,
+    storage_circuit: Arc<CatalogCircuit>,
 }
 
 impl CatalogAccess {
@@ -563,6 +567,7 @@ impl CatalogClients {
         Ok(CatalogAccess {
             inner: client,
             circuit: catalog.circuit.clone(),
+            storage_circuit: catalog.storage_circuit.clone(),
         })
     }
 
@@ -696,6 +701,12 @@ impl CatalogClients {
             } else {
                 Vec::new()
             };
+            let cancellation = opentelemetry::Context::current()
+                .get::<CancellationToken>()
+                .cloned();
+            let storage_factory =
+                self.storage
+                    .scoped_factory(engine, client.storage_circuit.clone(), cancellation);
             Arc::new(IcebergSchema {
                 catalog: client,
                 namespace,
@@ -703,6 +714,8 @@ impl CatalogClients {
                 loaded: RwLock::new(BTreeMap::new()),
                 metadata_relations,
                 source_tables: RwLock::new(BTreeMap::new()),
+                storage: self.storage.config,
+                storage_factory,
             })
         };
         provider.register_schema(database, schema)?;
@@ -718,6 +731,8 @@ struct IcebergSchema {
     loaded: RwLock<BTreeMap<String, Arc<dyn TableProvider>>>,
     metadata_relations: BTreeMap<String, Relation>,
     source_tables: RwLock<BTreeMap<String, Arc<PinnedSourceTable>>>,
+    storage: StorageIoConfig,
+    storage_factory: Arc<dyn StorageFactory>,
 }
 
 type PinnedSourceTable = OnceCell<Option<iceberg::table::Table>>;
@@ -741,7 +756,21 @@ impl IcebergSchema {
                     .call("load_table", self.catalog.inner.load_table(&identifier))
                     .await
                 {
-                    Ok(table) => Ok(Some(table)),
+                    Ok(table) => {
+                        // Preserve catalog-vended credentials and the native metadata cache.
+                        // Give spawned readers a request-owned cancellation token and keep
+                        // Iceberg CPU work on this engine's runtime.
+                        let io = FileIOBuilder::new(self.storage_factory.clone())
+                            .with_config(table.file_io().config().clone())
+                            .build();
+                        let table = table
+                            .into_builder()
+                            .file_io(io)
+                            .runtime(Runtime::current())
+                            .build()
+                            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                        Ok(Some(table))
+                    }
                     Err(error)
                         if error.downcast_ref::<iceberg::Error>().is_some_and(|error| {
                             error.kind() == IcebergErrorKind::TableNotFound
@@ -799,11 +828,7 @@ impl SchemaProvider for IcebergSchema {
         let provider: Arc<dyn TableProvider> = if let Some(relation) = relation {
             Arc::new(MetadataProvider::new(table, relation)?)
         } else {
-            Arc::new(
-                IcebergStaticTableProvider::try_new_from_table(table)
-                    .await
-                    .map_err(|error| DataFusionError::External(Box::new(error)))?,
-            )
+            Arc::new(BoundedIcebergTableProvider::new(table, self.storage)?)
         };
         let mut loaded = self.loaded.write().unwrap();
         Ok(Some(

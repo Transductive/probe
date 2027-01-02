@@ -29,26 +29,28 @@ anyhow = "1"
 async-graphql = { version = "7", default-features = false }
 async-trait = "0.1"
 async-stream = "0.3"
-arrow = { version = "58.4", default-features = false, features = ["ipc", "json"] }
-arrow-flight = "58.4"
-arrow-select = "58.4"
+arrow = { version = "60.2", default-features = false, features = ["ipc", "json"] }
+arrow-flight = "60.2"
+arrow-select = "60.2"
 axum = { version = "0.8", features = ["http2", "ws"] }
 bytes = { version = "1", features = ["serde"] }
-datafusion = { version = "54", optional = true }
+datafusion = { version = "56", optional = true }
 foyer = { version = "0.22.6", optional = true, features = ["serde"] }
 futures = "0.3"
 http-body-util = "0.1"
-iceberg = { version = "0.11", optional = true }
-iceberg-catalog-glue = { version = "0.11", optional = true }
-iceberg-catalog-rest = { version = "0.11", optional = true }
-iceberg-datafusion = { version = "0.11", optional = true }
-iceberg-storage-opendal = { version = "0.11", optional = true, default-features = false, features = ["opendal-s3", "opendal-fs"] }
+# The DataFusion 56 connector has moved upstream and is awaiting a crates.io release.
+# Use its exact Iceberg Rust revision for every Iceberg crate to share native types.
+iceberg = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52", optional = true }
+iceberg-catalog-glue = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52", optional = true }
+iceberg-catalog-rest = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52", optional = true }
+iceberg-datafusion = { git = "https://github.com/apache/datafusion-iceberg", rev = "1da137677f662302258a91a2b4384dd5846f8400", optional = true }
+iceberg-storage-opendal = { git = "https://github.com/apache/iceberg-rust", rev = "0c6e6b64a8963ca21d4646352a242771aa2dfa52", optional = true, default-features = false, features = ["opendal-s3", "opendal-fs"] }
 lapin = { version = "4.13", optional = true, features = ["rustls-native-certs"] }
 opentelemetry = "0.33"
 opentelemetry-appender-tracing = { version = "0.33", optional = true }
 opentelemetry_sdk = { version = "0.33", optional = true }
 opentelemetry-otlp = { version = "0.33", optional = true, default-features = false, features = ["grpc-tonic", "metrics", "logs", "trace"] }
-opendal = { version = "0.58", optional = true, default-features = false }
+opendal = { version = "0.59", optional = true, default-features = false }
 percent-encoding = "2"
 prost = "0.14"
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls"] }

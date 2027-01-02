@@ -1,34 +1,30 @@
-//! Profiled Iceberg scan integration using native file planning and Arrow reading.
-//!
-//! Record actual selected files, pruning, storage bytes, and scan wait time while
-//! honoring projection, predicate, snapshot, and pushed-down limit.
+//! Profile the native Iceberg DataSource without replacing its reader or fetch.
 
 use std::{
-    collections::HashMap,
+    any::Any,
     fmt,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Instant,
 };
 
-use crate::local::query_tracing::SpanScope;
+use crate::local::{
+    iceberg_source::{BoundedIcebergTasks, ScanTracker},
+    query_tracing::SpanScope,
+};
 use datafusion::{
+    common::tree_node::TreeNodeRecursion,
+    datasource::source::DataSourceExec,
     error::{DataFusionError, Result},
     execution::{SendableRecordBatchStream, TaskContext},
+    physical_expr::PhysicalExpr,
     physical_plan::{
-        DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
+        DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, metrics::MetricsSet,
         stream::RecordBatchStreamAdapter,
     },
 };
 use futures::StreamExt;
-use iceberg::{
-    Runtime,
-    arrow::{ArrowReaderBuilder, ScanMetrics},
-    scan::FileScanTaskStream,
-};
-use iceberg_datafusion::physical_plan::IcebergTableScan;
+use iceberg::table::Table;
+use iceberg_datafusion::read::IcebergDataSource;
 use opentelemetry::{Context, KeyValue, trace::FutureExt};
 use serde::Serialize;
 
@@ -49,71 +45,31 @@ pub(super) struct IcebergScanProfile {
     pub read_wait_ms: u64,
 }
 
-#[derive(Debug, Default)]
-struct ReadMetrics {
-    finished_bytes: u64,
-    observed: bool,
-    active: HashMap<u64, ScanMetrics>,
+/// The connector reports native reader bytes, including deletion files and cancelled reads.
+fn bytes_scanned(plan: &dyn ExecutionPlan) -> Option<u64> {
+    let metrics = plan.metrics()?.aggregate_by_name();
+    metrics
+        .iter()
+        .find(|metric| metric.value().name() == "bytes_scanned")
+        .map(|metric| metric.value().as_usize() as u64)
 }
 
-#[derive(Debug, Default)]
-struct ScanTracker {
-    started: AtomicU64,
-    planned: AtomicU64,
-    selected_files: AtomicU64,
-    selected_bytes: AtomicU64,
-    read_wait_micros: AtomicU64,
-    reads: Mutex<ReadMetrics>,
-}
-
-impl ScanTracker {
-    fn record_wait(&self, started: Instant) {
-        self.read_wait_micros.fetch_add(
-            started.elapsed().as_micros().min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
-    }
-
-    fn begin_read(self: &Arc<Self>, id: u64, metrics: ScanMetrics, span: SpanScope) -> ReadGuard {
-        let mut reads = self.reads.lock().unwrap();
-        reads.observed = true;
-        reads.active.insert(id, metrics);
-        ReadGuard {
-            tracker: self.clone(),
-            id,
-            span,
-            completed: false,
-        }
-    }
-
-    fn bytes_read(&self) -> Option<u64> {
-        let reads = self.reads.lock().unwrap();
-        reads.observed.then(|| {
-            reads
-                .active
-                .values()
-                .fold(reads.finished_bytes, |sum, metrics| {
-                    sum.saturating_add(metrics.bytes_read())
-                })
-        })
-    }
-}
-
+/// Finalize a read span after dropping the native stream, which flushes the last byte metric.
 struct ReadGuard {
-    tracker: Arc<ScanTracker>,
-    id: u64,
+    stream: Option<SendableRecordBatchStream>,
+    plan: Arc<dyn ExecutionPlan>,
+    bytes_before: u64,
     span: SpanScope,
     completed: bool,
 }
 
 impl Drop for ReadGuard {
     fn drop(&mut self) {
-        let mut reads = self.tracker.reads.lock().unwrap();
-        if let Some(metrics) = reads.active.remove(&self.id) {
-            reads.finished_bytes = reads.finished_bytes.saturating_add(metrics.bytes_read());
+        drop(self.stream.take());
+        if let Some(bytes) = bytes_scanned(self.plan.as_ref()) {
             self.span.attribute(KeyValue::new(
                 "probe.iceberg.bytes_read",
-                metrics.bytes_read().min(i64::MAX as u64) as i64,
+                bytes.saturating_sub(self.bytes_before).min(i64::MAX as u64) as i64,
             ));
         }
         self.span.finish(
@@ -127,50 +83,40 @@ impl Drop for ReadGuard {
     }
 }
 
-/// Executes Iceberg's native file planner and Arrow reader using the original
-/// optimized scan's snapshot, projection, predicate, limit and default reader options.
-/// The upstream DataFusion bridge drops the native ScanResult metrics.
+/// Delegates execution to the optimized native scan and attaches query-local tracing.
 #[derive(Debug)]
 pub(super) struct ProfiledIcebergScan {
     original: Arc<dyn ExecutionPlan>,
     catalog: String,
+    table: Table,
+    snapshot_id: Option<i64>,
     tracker: Arc<ScanTracker>,
     context: Context,
-    storage: crate::local::StorageIoConfig,
-    batch_size: usize,
 }
 
 impl ProfiledIcebergScan {
-    pub fn new(
+    pub(super) fn try_new(
         original: Arc<dyn ExecutionPlan>,
         catalog: &str,
         context: Context,
-        storage: crate::local::StorageIoConfig,
-        batch_size: usize,
-    ) -> Self {
-        Self {
-            original,
+    ) -> Option<Self> {
+        let source = original.downcast_ref::<DataSourceExec>()?.data_source();
+        let iceberg = (source.as_ref() as &dyn Any).downcast_ref::<IcebergDataSource>()?;
+        let tasks = (iceberg.file_scan_task_provider() as &dyn Any)
+            .downcast_ref::<BoundedIcebergTasks>()?;
+        Some(Self {
             catalog: catalog.to_owned(),
-            tracker: Arc::new(ScanTracker::default()),
+            table: tasks.table.clone(),
+            snapshot_id: tasks.snapshot_id(),
+            tracker: tasks.tracker.clone(),
             context,
-            storage,
-            batch_size,
-        }
+            original,
+        })
     }
 
-    fn scan(&self) -> &IcebergTableScan {
-        self.original
-            .downcast_ref::<IcebergTableScan>()
-            .expect("Iceberg scan")
-    }
-
-    pub fn profile(&self, operator_id: usize) -> IcebergScanProfile {
-        let scan = self.scan();
-        let table = scan.table();
-        let snapshot_id = scan
-            .snapshot_id()
-            .or_else(|| table.metadata().current_snapshot_id());
-        let snapshot_data_files = match snapshot_id {
+    pub(super) fn profile(&self, operator_id: usize) -> IcebergScanProfile {
+        let table = &self.table;
+        let snapshot_data_files = match self.snapshot_id {
             Some(id) => table
                 .metadata()
                 .snapshot_by_id(id)
@@ -199,13 +145,13 @@ impl ProfiledIcebergScan {
             database: table.identifier().namespace().to_string(),
             table: table.identifier().name().to_owned(),
             table_uuid: table.metadata().uuid(),
-            snapshot_id: snapshot_id.map(|id| id.to_string()),
+            snapshot_id: self.snapshot_id.map(|id| id.to_string()),
             snapshot_data_files,
             scans_started,
             files_selected,
             files_pruned,
             selected_file_bytes: self.tracker.selected_bytes.load(Ordering::Relaxed),
-            bytes_read: self.tracker.bytes_read(),
+            bytes_read: bytes_scanned(self.original.as_ref()),
             read_wait_ms: self.tracker.read_wait_micros.load(Ordering::Relaxed) / 1000,
         }
     }
@@ -213,23 +159,27 @@ impl ProfiledIcebergScan {
 
 impl DisplayAs for ProfiledIcebergScan {
     fn fmt_as(&self, format: DisplayFormatType, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(writer, "IcebergTableScan: ")?;
         self.original.fmt_as(format, writer)
     }
 }
 
 impl ExecutionPlan for ProfiledIcebergScan {
-    fn name(&self) -> &str {
-        self.original.name()
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        self.original.apply_expressions(f)
     }
-
+    fn name(&self) -> &str {
+        "IcebergTableScan"
+    }
     fn properties(&self) -> &Arc<PlanProperties> {
         self.original.properties()
     }
-
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![]
     }
-
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
@@ -239,82 +189,49 @@ impl ExecutionPlan for ProfiledIcebergScan {
         }
         Ok(self)
     }
+    fn metrics(&self) -> Option<MetricsSet> {
+        self.original.metrics()
+    }
 
     fn execute(
         &self,
         partition: usize,
-        _context: Arc<TaskContext>,
+        task_context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         if partition != 0 {
             return Err(DataFusionError::Execution(
                 "invalid Iceberg scan partition".into(),
             ));
         }
-        let scan = self.scan();
-        let table = scan.table().clone();
-        let snapshot_id = scan
-            .snapshot_id()
-            .or_else(|| table.metadata().current_snapshot_id());
-        let projection = scan.projection().map(<[String]>::to_vec);
-        let predicate = scan.predicates().cloned();
-        let mut remaining = scan.limit();
+        let original = self.original.clone();
+        let table = self.table.clone();
+        let snapshot_id = self.snapshot_id;
+        let catalog = self.catalog.clone();
         let tracker = self.tracker.clone();
         let context = self.context.clone();
-        let catalog = self.catalog.clone();
-        let storage = self.storage;
-        let batch_size = self.batch_size;
         let stream = async_stream::try_stream! {
             let mut scan_span = SpanScope::new(&context, "probe.iceberg.scan", [
                 KeyValue::new("probe.catalog", catalog),
                 KeyValue::new("probe.database", table.identifier().namespace().to_string()),
                 KeyValue::new("probe.table", table.identifier().name().to_owned()),
             ]);
-            if let Some(snapshot) = snapshot_id { scan_span.attribute(KeyValue::new("probe.iceberg.snapshot_id", snapshot)); }
-            let id = tracker.started.fetch_add(1, Ordering::Relaxed);
-            let mut builder = table.scan().with_concurrency_limit(storage.manifest_concurrency).with_data_file_concurrency_limit(storage.file_concurrency);
-            if let Some(snapshot_id) = snapshot_id { builder = builder.snapshot_id(snapshot_id); }
-            if let Some(projection) = projection { builder = builder.select(projection); }
-            if let Some(predicate) = predicate { builder = builder.with_filter(predicate); }
-            let scan = builder.build().map_err(iceberg_error)?;
-            let started = Instant::now();
-            let mut planning_span = SpanScope::new(&scan_span.context(), "probe.iceberg.plan_files", []);
-            let mut files = scan.plan_files().with_context(planning_span.context()).await.map_err(iceberg_error)?;
-            tracker.record_wait(started);
-            let file_tracker = tracker.clone();
-            let tasks: FileScanTaskStream = Box::pin(async_stream::try_stream! {
-                let mut selected = 0_i64;
-                loop {
-                    let task = files.next().with_context(planning_span.context()).await;
-                    let Some(task) = task else { break; };
-                    let task = task?;
-                    selected = selected.saturating_add(1);
-                    file_tracker.selected_files.fetch_add(1, Ordering::Relaxed);
-                    file_tracker.selected_bytes.fetch_add(task.file_size_in_bytes(), Ordering::Relaxed);
-                    yield task;
-                }
-                planning_span.attribute(KeyValue::new("probe.iceberg.files_selected", selected));
-                planning_span.finish("completed", false);
-                file_tracker.planned.fetch_add(1, Ordering::Release);
-            });
-            let result = ArrowReaderBuilder::new(table.file_io().clone(), Runtime::current())
-                .with_data_file_concurrency_limit(storage.file_concurrency)
-                .with_range_fetch_concurrency(storage.range_concurrency)
-                .with_batch_size(batch_size)
-                .build().read(tasks).map_err(iceberg_error)?;
-            let mut read = tracker.begin_read(id, result.metrics().clone(), SpanScope::new(&scan_span.context(), "probe.iceberg.read", []));
-            let mut batches = result.stream();
-            // End the iterator as soon as the pushed-down limit is satisfied.
-            while remaining != Some(0) {
+            if let Some(id) = snapshot_id { scan_span.attribute(KeyValue::new("probe.iceberg.snapshot_id", id)); }
+            tracker.started.fetch_add(1, Ordering::Relaxed);
+            let bytes_before = bytes_scanned(original.as_ref()).unwrap_or_default();
+            let batches = {
+                // File task planning captures this parent; the read stream is polled
+                // separately under its read span so storage sees the query token.
+                let _scope = scan_span.context().attach();
+                original.execute(partition, task_context)
+            };
+            let mut read = ReadGuard { stream: Some(batches?), plan: original, bytes_before,
+                span: SpanScope::new(&scan_span.context(), "probe.iceberg.read", []), completed: false };
+            loop {
                 let started = Instant::now();
-                let batch = batches.next().with_context(read.span.context()).await;
-                tracker.record_wait(started);
-                let Some(batch) = batch else { break; };
-                let batch = batch.map_err(iceberg_error)?;
-                if let Some(left) = &mut remaining {
-                    let count = (*left).min(batch.num_rows());
-                    *left -= count;
-                    yield batch.slice(0, count);
-                } else { yield batch; }
+                let next = read.stream.as_mut().unwrap().next().with_context(read.span.context()).await;
+                tracker.read_wait_micros.fetch_add(started.elapsed().as_micros().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+                let Some(batch) = next else { break; };
+                yield batch?;
             }
             read.completed = true;
             drop(read);
@@ -325,8 +242,4 @@ impl ExecutionPlan for ProfiledIcebergScan {
             stream,
         )))
     }
-}
-
-fn iceberg_error(error: iceberg::Error) -> DataFusionError {
-    DataFusionError::External(Box::new(error))
 }
