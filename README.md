@@ -34,6 +34,7 @@ the built-in catalog. The first query needs no external storage.
 
 1. [Submitting a query](docs/queries.md). Send SQL over HTTP, Arrow Flight or GraphQL and consume the result.
 2. [Iceberg catalogs](docs/catalogs.md). Connect a REST or Glue catalog and distinguish startup configuration from runtime registration.
+   [Iceberg metadata tables](docs/iceberg-metadata.md) expose snapshots, manifests, file statistics and partitions through SQL.
 3. [Query inspection](docs/console.md). Match a query to its engine and separate execution time from time spent waiting for a client.
 4. [Admission and capacity](docs/capacity.md). Interpret a full queue, a saturated engine or a storage bottleneck.
 5. [Deployment](docs/deployment.md). Set up Compose, restrict access, size the service and connect telemetry.

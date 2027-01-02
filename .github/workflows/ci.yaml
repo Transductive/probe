@@ -172,13 +172,16 @@ jobs:
         run: node infrastructure/smoke/ingress.mjs "$PROBE_SMOKE_IMAGE"
       - name: Build Iceberg Fixture
         if: steps.scope.outputs.mode == 'full'
-        run: docker compose -f infrastructure/smoke/compose.yaml build bootstrap seed
+        run: docker compose -f infrastructure/smoke/compose.yaml --profile spark build bootstrap seed spark-metadata
       - name: Start Polaris, RustFS and Probe
         if: steps.scope.outputs.mode == 'full'
         run: docker compose -f infrastructure/smoke/compose.yaml --profile tracing --profile glue up -d --no-build tempo collector glue probe
       - name: Verify Iceberg Reads Across All Transports
         if: steps.scope.outputs.mode == 'full'
         run: docker compose -f infrastructure/smoke/compose.yaml run --rm --no-deps smoke
+      - name: Compare Iceberg Metadata Tables Against Spark
+        if: steps.scope.outputs.mode == 'full'
+        run: docker compose -f infrastructure/smoke/compose.yaml --profile spark run -T --rm --no-deps spark-metadata
       - name: Verify Storage Cancellation and Outage Recovery
         if: steps.scope.outputs.mode == 'full'
         run: |
@@ -196,10 +199,10 @@ jobs:
         run: docker compose -f infrastructure/smoke/compose.yaml --profile glue run -T --rm --no-deps smoke verify-glue
       - name: Fixture Logs on Failure
         if: steps.scope.outputs.mode == 'full' && failure()
-        run: docker compose -f infrastructure/smoke/compose.yaml --profile tracing --profile glue logs --tail 100
+        run: docker compose -f infrastructure/smoke/compose.yaml --profile tracing --profile glue --profile spark logs --tail 100
       - name: Stop Disposable Iceberg Fixture
         if: steps.scope.outputs.mode == 'full' && always()
-        run: docker compose -f infrastructure/smoke/compose.yaml --profile tracing --profile glue down --volumes
+        run: docker compose -f infrastructure/smoke/compose.yaml --profile tracing --profile glue --profile spark down --volumes
 
   release:
     name: Publish GitHub Release

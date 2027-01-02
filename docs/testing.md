@@ -45,6 +45,19 @@ docker compose -f infrastructure/smoke/compose.yaml down --volumes
 
 The stack creates an Iceberg REST catalog in Apache Polaris backed by a RustFS bucket. The seed service writes a partitioned Iceberg V2 table with two Parquet data files and a position delete. The client checks the exact rows over an HTTP Arrow cursor, Arrow Flight, and a GraphQL subscription. It also removes the cold partition's object from the disposable bucket, confirms that a cold scan fails and that Probe can still query the hot partition, then restores the object. The fixture uses its own Docker network and test credentials.
 
+## Spark Metadata Table Parity
+
+Run Spark 4.1 with the same Iceberg Java version as the seed against the disposable Polaris catalog. The fixture compares all eight metadata tables, including historical snapshots, branches and tags, data and delete file counts, typed partition values, file metrics and binary bounds. Additional fixture tables cover equality deletes, partition evolution, unpartitioned and empty tables. Several data file paths deliberately have no underlying Parquet object.
+
+```sh
+docker compose -f infrastructure/smoke/compose.yaml --profile spark build spark-metadata
+docker compose -f infrastructure/smoke/compose.yaml up -d --build probe
+docker compose -f infrastructure/smoke/compose.yaml --profile spark run --rm --no-deps spark-metadata
+docker compose -f infrastructure/smoke/compose.yaml --profile spark down --volumes
+```
+
+The regular smoke client also verifies the metadata scan profile and reads via HTTP JSON, native Arrow Flight and GraphQL subscriptions. A 300-file metadata-only fixture checks a multi-batch cursor and confirms that a pushed-down limit stops after the first manifest. Spark remains an independent integration-test oracle.
+
 ## AWS Glue Catalog Regression
 
 The optional `glue` profile adds a disposable Moto Glue service. Probe uses the actual AWS Glue SDK for catalog operations and the same real Iceberg table and RustFS data files as the REST fixture. The test registers the existing metadata through Glue, scans the hot partition, checks the position delete, and verifies the scan's pruning metrics.

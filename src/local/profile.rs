@@ -110,6 +110,11 @@ pub(super) fn instrument(
                     batch_size,
                 ))
                     as Arc<dyn ExecutionPlan>))
+            } else if let Some(scan) = plan.downcast_ref::<super::iceberg_metadata::MetadataScan>()
+            {
+                Ok(Transformed::yes(
+                    Arc::new(scan.with_scope(context.clone())) as Arc<dyn ExecutionPlan>
+                ))
             } else {
                 Ok(Transformed::no(plan))
             }

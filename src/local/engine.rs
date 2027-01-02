@@ -26,7 +26,6 @@ use datafusion::{
     },
     physical_plan::execute_stream,
     prelude::SessionContext,
-    sql::{parser::Statement, sqlparser::ast},
 };
 use futures::StreamExt;
 use opentelemetry::{
@@ -2054,12 +2053,12 @@ async fn plan_query(
             .build(),
     );
     let state = context.state();
-    let statement =
-        state.sql_to_statement(&request.sql, &state.config().options().sql_parser.dialect)?;
-    ensure!(
-        matches!(statement, Statement::Statement(ref sql) if matches!(sql.as_ref(), ast::Statement::Query(_))),
-        "only a single read-only SQL query is allowed"
-    );
+    let (statement, metadata_relations) = super::iceberg_metadata::parse_query(
+        &state,
+        &request.sql,
+        &request.catalog,
+        &request.database,
+    )?;
     let list_metadata = state.config().information_schema()
         && state
             .resolve_table_references(&statement)?
@@ -2074,6 +2073,7 @@ async fn plan_query(
             &request.catalog,
             &request.database,
             list_metadata,
+            metadata_relations,
         )
         .await?;
     context.register_catalog(&request.catalog, provider);
