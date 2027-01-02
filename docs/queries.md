@@ -28,6 +28,39 @@ curl --http2-prior-knowledge 'http://localhost:8080/v1/cursors/<id>?format=ndjso
 curl --http2-prior-knowledge 'http://localhost:8080/v1/cursors/<id>?format=arrow' -o result.arrow
 ```
 
+### Exact Query Caching
+
+Request caching when a query has no completed cached result:
+
+```json
+{"catalog":"local","database":"public","sql":"SELECT 42 AS answer","cache":{"ttl_seconds":300}}
+```
+
+The backend keys the cache by the exact submitted SQL, catalog, and database. After the result iterator completes successfully, its Arrow IPC bytes can be reused by any client of that backend for the requested TTL. A request with no `cache` options reads an existing entry and executes normally on a miss without populating the cache. A hit retains its original expiration even if the new caller requests another TTL. Set `"cache":{"bypass":true}` to execute without consulting or populating the cache. Case, spacing, and namespace differences produce distinct keys.
+
+Probe inserts individual uncompressed Arrow IPC batches into Foyer as they are produced. A completed query manifest identifies their original order and supplies the expiration. Results can span the memory and disk tiers, with the entry limit applying to each individual batch. A batch that cannot be cached skips population for the whole query and live delivery proceeds. Abandoned or failed executions never publish incomplete manifests. On lookup, a missing batch invalidates the manifest and the query executes live. Cache hits skip DataFusion admission and fetch batches on demand through the same preview and single-use cursor APIs. An issued cursor retains its manifest after TTL expiry, subject to Foyer capacity eviction. If a batch disappears during a replay, the stream fails explicitly and the client can retry the query. Catalog management changes invalidate existing manifests on the backend. External Iceberg table changes remain subject to the chosen TTL.
+
+Each result still has a fresh query ID. A hit is indicated by `cache_hit: true` in the JSON envelope, `X-Probe-Cache-Hit: true` in HTTP/Flight metadata, or the GraphQL `cacheHit` field. There is no engine assignment on a hit, so engine identity fields are null and engine identity headers are omitted.
+
+#### Cache Population Status
+
+Inline JSON and cursor envelopes expose a `cache` object containing `status`, `reason`, and `requested_ttl_seconds`. HTTP and Flight response metadata include `X-Probe-Cache-Status` and, when applicable, `X-Probe-Cache-Rejection-Reason`. GraphQL exposes `cache { status reason requestedTtlSeconds }` on the result and subscription batch types. Streaming responses can start with a pending outcome. Poll `GET /v1/queries/{query_id}` on the owning backend for the current execution, delivery, and cache population state regardless of which protocol submitted the query.
+
+```json
+{
+  "query_id": "7a82ea4d-1997-4b29-a503-d4b66808be88",
+  "status": "completed",
+  "delivery_status": "completed",
+  "cache": {
+    "status": "rejected",
+    "reason": "capacity_exhausted",
+    "requested_ttl_seconds": 300
+  }
+}
+```
+
+Cache states are `not_requested`, `bypassed`, `hit`, `pending`, `stored`, and `rejected`. `stored` records successful publication at completion, even if the cache later evicts or expires the result. Rejected population preserves successful live query delivery. The reason identifies a disabled cache, capacity exhaustion, an oversized entry, memory pressure, encoding failure, eviction before completion, catalog change, a superseding capture, query failure, cancellation, incomplete delivery, or a schema-only request. Query status remains available while work is active and according to the configured query history retention after completion. A missing or expired history entry returns HTTP 404.
+
 ### Encodings
 
 NDJSON emits a JSON object per row with newlines between records. JSON, NDJSON, and GraphQL rows disambiguate repeated column and nested struct field names with numeric suffixes while preserving existing names. For example, fields `n`, `n`, and `n_2` become `n`, `n_3`, and `n_2`.
@@ -46,11 +79,11 @@ For a direct streaming POST response, set `"stream": true` with `response_type` 
 
 ### Result Limits
 
-Automatic inline/cursor selection retains inspected Arrow batches in Probe while checking result size, including the complete inline JSON response envelope. An oversized inline preview is promoted to a cursor using the same query and buffered batches. Cursor expiry begins when the response has completed and the ticket buffer has been released by the transport. That preview memory is attributed to its engine as `buffered_result_bytes`. JSON encoding can allocate additional transient buffers outside DataFusion's reservation accounting, and DataFusion operators may hold their own execution state.
+Automatic inline/cursor selection retains inspected Arrow batches in Probe while checking result size, including the complete inline JSON response envelope. Batch reservations count shared Arrow backing allocations once within each batch, including buffers shared by IPC-decoded columns. An oversized inline preview is promoted to a cursor using the same query and buffered batches. Cursor expiry begins when the response has completed and the ticket buffer has been released by the transport. That preview memory is attributed to its engine as `buffered_result_bytes`. JSON encoding can allocate additional transient buffers outside DataFusion's reservation accounting, and DataFusion operators may hold their own execution state.
 
 ### Query and Engine Identifiers
 
-Successful query and cursor responses include `X-Probe-Query-Id`, `X-Probe-Engine-Id` (zero-based pool index), `X-Probe-Engine-UUID`, and `X-Probe-Backend-UUID`. JSON envelopes carry the same identities. Flight includes these values in response metadata and GraphQL exposes them as selectable fields on its result and batch types. Disconnecting cancels the stream and releases its engine reservation.
+Successful query and cursor responses include `X-Probe-Query-Id`, `X-Probe-Backend-UUID`, and `X-Probe-Cache-Hit`. Engine-executed queries also include `X-Probe-Engine-Id` (zero-based pool index) and `X-Probe-Engine-UUID`. JSON envelopes carry the same identities. Flight includes these values in response metadata and GraphQL exposes them as selectable fields on its result and batch types. Disconnecting cancels the stream and releases its resources.
 
 ## Arrow Flight
 
@@ -73,6 +106,8 @@ for chunk in reader:
 ## GraphQL
 
 Send GraphQL requests to `POST /graphql`. The `sql` read field returns JSON rows or a cursor for large results, under the same limits as HTTP.
+
+The optional `cache` argument is available on both `sql` and `sqlBatches`. For example, `cache: {ttlSeconds: 300}` populates on a miss, and `cache: {bypass: true}` bypasses the cache. Metadata-only planning does not populate the result cache.
 
 Each document contains exactly one operation with one `sql` or `sqlBatches` field and at most one optional named or inline fragment. Repeated fragments, nested fragments, and multiple operations are rejected before GraphQL validation or engine admission. Separate requests and subscriptions can run concurrently. Schema introspection has its own bounded selection budget for GraphiQL and client tooling.
 

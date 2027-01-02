@@ -11,6 +11,8 @@ export type QueryStatus =
 
 export interface QueryActivity {
   metadata_only?: boolean;
+  cache_hit?: boolean;
+  cache?: CachePopulation;
   id: string;
   transport: string;
   catalog: string;
@@ -32,6 +34,12 @@ export interface QueryActivity {
   delivery_channel: DeliveryChannel | null;
   delivery_status?: "not_started" | "pending" | "awaiting_cursor" | "streaming" | "completed" | "interrupted" | "abandoned";
   delivery_finished_at_ms?: number | null;
+}
+
+export interface CachePopulation {
+  status: "not_requested" | "bypassed" | "hit" | "pending" | "stored" | "rejected";
+  reason: string | null;
+  requested_ttl_seconds: number | null;
 }
 
 export function isQueryActive(query: QueryActivity) {
@@ -213,6 +221,7 @@ export interface AdminSnapshot {
   resources?: BackendResourceLoad | null;
   pending_cursors: number;
   catalog_writes_in_flight?: number;
+  query_cache?: { enabled: false } | { enabled: true; memory_bytes: number; memory_limit_bytes: number; disk_limit_bytes: number; hits: number; misses: number; bypasses: number; tracked_entries: number; tracked_batches?: number };
   workload?: { counters: { submitted: number; ingress_query_rejected?: number; ingress_cursor_rejected?: number; ingress_other_rejected?: number; catalog_busy_rejected?: number; catalog_unavailable_rejected?: number }; metadata?: { submitted: number; active: number; queued: number; capacity_rejected: number; unavailable_rejected: number } } | null;
   result_memory?: {
     reserved_bytes: number;

@@ -15,36 +15,164 @@ use std::{
 
 use anyhow::{Result, bail};
 use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    contract::{DeliveryChannel, ErrorKind, PreviewEncoding, QueryIdentity, ServiceError},
+    contract::{
+        CachePopulation, CacheRejectionReason, DeliveryChannel, ErrorKind, PreviewEncoding,
+        QueryIdentity, ServiceError,
+    },
     encoding::measure_json,
-    limits::{Reservation, ResultBudget},
+    limits::{Reservation, ResultBudget, batch_memory_size},
 };
 
-use super::engine::{QueryStopped, QueryStream};
+use super::{
+    activity::{DeliveryTrace, QueryStatus, QueryTrace},
+    engine::{QueryStopped, QueryStream},
+    query_cache::{CacheCapture, CacheReplay},
+};
 
 /// Original consumer-side iterator plus its retained preview prefix.
 /// The current batch reservation survives until the next consumer poll or drop.
 pub struct Batches {
     schema: SchemaRef,
+    identity: QueryIdentity,
     buffered: VecDeque<(RecordBatch, BatchReservation)>,
     buffered_bytes: u64,
     current: Option<BatchReservation>,
     budget: Arc<ResultBudget>,
-    stream: QueryStream,
+    stream: ResultStream,
+    capture: Option<CacheCapture>,
+    pending_capture: Option<CaptureTask>,
 }
+
+type CaptureTask = JoinHandle<(Option<CacheCapture>, RecordBatch, BatchReservation)>;
+type ReplayTask = JoinHandle<(CacheReplay, Option<Result<RecordBatch>>)>;
 
 struct BatchReservation {
     _reservation: Reservation,
-    counter: Arc<AtomicU64>,
+    counter: Option<Arc<AtomicU64>>,
     bytes: u64,
 }
 
 impl Drop for BatchReservation {
     fn drop(&mut self) {
-        self.counter.fetch_sub(self.bytes, Ordering::Relaxed);
+        if let Some(counter) = &self.counter {
+            counter.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+// Both sources have a single demand-driven consumer. Cache replay has its own
+// query activity and cancellation, but deliberately holds no engine reservation.
+enum ResultStream {
+    Live(Box<QueryStream>),
+    Cached(Box<CachedStream>),
+}
+
+struct CachedStream {
+    reader: Option<CacheReplay>,
+    pending: Option<ReplayTask>,
+    trace: QueryTrace,
+    delivery: DeliveryTrace,
+    cancellation: CancellationToken,
+    shutdown: CancellationToken,
+}
+
+impl CachedStream {
+    fn check_open(&self) -> Result<()> {
+        if self.shutdown.is_cancelled() {
+            return Err(QueryStopped::Shutdown.into());
+        }
+        if self.cancellation.is_cancelled() {
+            return Err(QueryStopped::UserCancelled.into());
+        }
+        Ok(())
+    }
+
+    async fn next(&mut self) -> Option<Result<RecordBatch>> {
+        if let Err(error) = self.check_open() {
+            self.reader.take();
+            self.pending.take();
+            return Some(Err(error));
+        }
+        if self.pending.is_none() {
+            let mut reader = self.reader.take()?;
+            self.pending = Some(tokio::spawn(async move {
+                let batch = reader.next().await;
+                (reader, batch)
+            }));
+        }
+        // Preserve the pending poll if a caller cancels its next() future and
+        // later resumes this iterator. No decoded batch can be discarded.
+        let result = self.pending.as_mut()?.await;
+        self.pending = None;
+        match result {
+            Ok((reader, Some(Ok(batch)))) => {
+                if let Err(error) = self.check_open() {
+                    return Some(Err(error));
+                }
+                self.reader = Some(reader);
+                self.trace.batch(batch.num_rows() as u64);
+                Some(Ok(batch))
+            }
+            Ok((_, None)) => {
+                if let Err(error) = self.check_open() {
+                    return Some(Err(error));
+                }
+                self.trace.finish(QueryStatus::Completed);
+                None
+            }
+            Ok((_, Some(Err(error)))) => {
+                self.trace.finish(QueryStatus::Failed);
+                Some(Err(error))
+            }
+            Err(error) => {
+                self.trace.finish(QueryStatus::Failed);
+                Some(Err(error.into()))
+            }
+        }
+    }
+}
+
+impl ResultStream {
+    fn cache_population(&self) -> CachePopulation {
+        match self {
+            Self::Live(stream) => stream.cache_population(),
+            Self::Cached(stream) => stream.trace.cache_population(),
+        }
+    }
+    fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Live(stream) => stream.is_cancelled(),
+            Self::Cached(stream) => stream.check_open().is_err(),
+        }
+    }
+    fn cancel(&self) {
+        match self {
+            Self::Live(stream) => stream.cancel(),
+            Self::Cached(stream) => stream.cancellation.cancel(),
+        }
+    }
+    fn mark_cursor(&self, waiting: bool) {
+        match self {
+            Self::Live(stream) => stream.mark_cursor(waiting),
+            Self::Cached(stream) => stream.delivery.mark_cursor(waiting),
+        }
+    }
+    async fn check_open(&mut self) -> Result<()> {
+        match self {
+            Self::Live(stream) => stream.check_open().await,
+            Self::Cached(stream) => stream.check_open(),
+        }
+    }
+    async fn next(&mut self) -> Option<Result<RecordBatch>> {
+        match self {
+            Self::Live(stream) => stream.next().await,
+            Self::Cached(stream) => stream.next().await,
+        }
     }
 }
 
@@ -52,11 +180,64 @@ impl Batches {
     pub fn new(stream: QueryStream, budget: Arc<ResultBudget>) -> Self {
         Self {
             schema: stream.schema(),
+            identity: QueryIdentity {
+                query_id: stream.query_id.clone(),
+                engine_id: Some(stream.engine_id),
+                engine_uuid: Some(stream.engine_uuid),
+                backend_uuid: stream.backend_uuid,
+                cache_hit: false,
+                cache: stream.cache_population(),
+            },
             buffered: VecDeque::new(),
             buffered_bytes: 0,
             current: None,
             budget,
-            stream,
+            stream: ResultStream::Live(Box::new(stream)),
+            capture: None,
+            pending_capture: None,
+        }
+    }
+
+    pub fn with_capture(mut self, capture: Option<CacheCapture>) -> Self {
+        self.capture = capture;
+        self
+    }
+
+    pub fn cached(
+        reader: CacheReplay,
+        trace: QueryTrace,
+        backend_uuid: Uuid,
+        shutdown: CancellationToken,
+        budget: Arc<ResultBudget>,
+    ) -> Self {
+        let identity = QueryIdentity {
+            query_id: trace.id(),
+            engine_id: None,
+            engine_uuid: None,
+            backend_uuid,
+            cache_hit: true,
+            cache: trace.cache_population(),
+        };
+        let schema = reader.schema();
+        let cancellation = trace.cancellation();
+        let delivery = trace.delivery_trace();
+        Self {
+            schema,
+            identity,
+            buffered: VecDeque::new(),
+            buffered_bytes: 0,
+            current: None,
+            budget,
+            stream: ResultStream::Cached(Box::new(CachedStream {
+                reader: Some(reader),
+                pending: None,
+                trace,
+                delivery,
+                cancellation,
+                shutdown,
+            })),
+            capture: None,
+            pending_capture: None,
         }
     }
 
@@ -65,38 +246,40 @@ impl Batches {
     }
 
     pub fn query_id(&self) -> &str {
-        &self.stream.query_id
+        &self.identity.query_id
     }
 
-    pub fn engine_id(&self) -> usize {
-        self.stream.engine_id
-    }
-
-    pub fn engine_uuid(&self) -> Uuid {
-        self.stream.engine_uuid
-    }
-    pub fn backend_uuid(&self) -> Uuid {
-        self.stream.backend_uuid
-    }
     pub fn identity(&self) -> QueryIdentity {
-        QueryIdentity {
-            query_id: self.query_id().to_owned(),
-            engine_id: self.engine_id(),
-            engine_uuid: self.engine_uuid(),
-            backend_uuid: self.backend_uuid(),
-        }
+        let mut identity = self.identity.clone();
+        identity.cache = self.cache_population();
+        identity
+    }
+
+    pub fn cache_population(&self) -> CachePopulation {
+        self.stream.cache_population()
     }
 
     pub fn delivered(&mut self, channel: DeliveryChannel, rows: usize, batches: usize) {
-        self.stream.delivered(channel, rows, batches);
+        match &mut self.stream {
+            ResultStream::Live(stream) => stream.delivered(channel, rows, batches),
+            ResultStream::Cached(stream) => {
+                stream.delivery.record(channel, rows as u64, batches as u64)
+            }
+        }
     }
 
     pub fn begin_delivery(&mut self, channel: DeliveryChannel) {
-        self.stream.begin_delivery(channel);
+        match &mut self.stream {
+            ResultStream::Live(stream) => stream.begin_delivery(channel),
+            ResultStream::Cached(stream) => stream.delivery.begin(channel),
+        }
     }
 
     pub fn finish_delivery(&mut self, channel: DeliveryChannel) {
-        self.stream.finish_delivery(channel);
+        match &mut self.stream {
+            ResultStream::Live(stream) => stream.finish_delivery(channel),
+            ResultStream::Cached(stream) => stream.delivery.finish(channel),
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -111,29 +294,117 @@ impl Batches {
                 if let Err(error) = self.stream.check_open().await {
                     self.buffered.clear();
                     self.buffered_bytes = 0;
+                    if let Some(capture) = self.capture.take() {
+                        capture.reject(if self.stream.is_cancelled() {
+                            CacheRejectionReason::Cancelled
+                        } else {
+                            CacheRejectionReason::QueryFailed
+                        });
+                    }
                     return Some(Err(error));
                 }
                 self.current = Some(reservation);
                 Some(Ok(batch))
             }
-            None => match self.stream.next().await? {
-                Ok(batch) => match self.reserve(&batch) {
-                    Ok(reservation) => {
-                        self.current = Some(reservation);
-                        Some(Ok(batch))
-                    }
-                    Err(error) => Some(Err(error)),
-                },
+            None => match self.pull().await? {
+                Ok((batch, reservation)) => {
+                    self.current = Some(reservation);
+                    Some(Ok(batch))
+                }
                 Err(error) => Some(Err(error)),
             },
         }
     }
 
+    // Preview and streaming share this exact pull path, so a promoted cursor
+    // never writes its already captured preview batches a second time.
+    async fn pull(&mut self) -> Option<Result<(RecordBatch, BatchReservation)>> {
+        if self.pending_capture.is_some() {
+            return Some(self.finish_capture_batch().await);
+        }
+        match self.stream.next().await {
+            Some(Ok(batch)) => {
+                let reservation = match self.reserve(&batch) {
+                    Err(_) if self.capture.is_some() => {
+                        if let Some(capture) = self.capture.take() {
+                            capture.reject(CacheRejectionReason::MemoryPressure);
+                        }
+                        self.reserve(&batch)
+                    }
+                    result => result,
+                };
+                match reservation {
+                    Ok(reservation) => {
+                        if let Some(capture) = self.capture.take() {
+                            self.pending_capture = Some(tokio::task::spawn_blocking(move || {
+                                let capture = capture.write(&batch);
+                                (capture, batch, reservation)
+                            }));
+                            return Some(self.finish_capture_batch().await);
+                        }
+                        Some(Ok((batch, reservation)))
+                    }
+                    Err(error) => {
+                        if let Some(capture) = self.capture.take() {
+                            capture.reject(CacheRejectionReason::MemoryPressure);
+                        }
+                        Some(Err(error))
+                    }
+                }
+            }
+            Some(Err(error)) => {
+                if let Some(capture) = self.capture.take() {
+                    capture.reject(if self.stream.is_cancelled() {
+                        CacheRejectionReason::Cancelled
+                    } else {
+                        CacheRejectionReason::QueryFailed
+                    });
+                }
+                Some(Err(error))
+            }
+            None => {
+                if let Some(capture) = self.capture.take() {
+                    if self.stream.is_cancelled() {
+                        capture.reject(CacheRejectionReason::Cancelled);
+                    } else {
+                        let _ = tokio::task::spawn_blocking(move || capture.finish()).await;
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    async fn finish_capture_batch(&mut self) -> Result<(RecordBatch, BatchReservation)> {
+        // The worker owns both batch and reservation until this poll completes,
+        // including if the caller drops a pending next() future or the stream.
+        let result = self
+            .pending_capture
+            .as_mut()
+            .expect("pending cache capture")
+            .await;
+        self.pending_capture = None;
+        let (capture, batch, reservation) = result?;
+        if self.stream.is_cancelled() {
+            if let Some(capture) = capture {
+                capture.reject(CacheRejectionReason::Cancelled);
+            }
+            return Err(QueryStopped::UserCancelled.into());
+        }
+        self.capture = capture;
+        Ok((batch, reservation))
+    }
+
     fn reserve(&self, batch: &RecordBatch) -> Result<BatchReservation> {
-        let bytes = batch.get_array_memory_size();
+        let bytes = batch_memory_size(batch);
         let reservation = self.budget.reserve_batch(bytes)?;
-        let counter = self.stream.buffered_result_bytes.clone();
-        counter.fetch_add(bytes as u64, Ordering::Relaxed);
+        let counter = match &self.stream {
+            ResultStream::Live(stream) => Some(stream.buffered_result_bytes.clone()),
+            ResultStream::Cached(_) => None,
+        };
+        if let Some(counter) = &counter {
+            counter.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
         Ok(BatchReservation {
             _reservation: reservation,
             counter,
@@ -149,10 +420,10 @@ impl Batches {
     ) -> Result<Preview> {
         let mut rows = 0usize;
         let mut bytes = 0usize;
-        while let Some(batch) = self.stream.next().await {
-            let batch = batch?;
+        while let Some(batch) = self.pull().await {
+            let (batch, reservation) = batch?;
             rows = rows.saturating_add(batch.num_rows());
-            let batch_bytes = batch.get_array_memory_size();
+            let batch_bytes = batch_memory_size(&batch);
             bytes = bytes.saturating_add(batch_bytes);
             if bytes > self.budget.limits.cursor_bytes {
                 return Err(ServiceError::new(
@@ -161,7 +432,6 @@ impl Batches {
                 )
                 .into());
             }
-            let reservation = self.reserve(&batch)?;
             self.buffered_bytes += reservation.bytes;
             self.buffered.push_back((batch, reservation));
             if rows > max_rows || bytes > max_bytes {

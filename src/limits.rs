@@ -5,6 +5,7 @@
 //! covers retained batches, encoder workspace, and encoded result buffers.
 
 use std::{
+    collections::HashMap,
     io,
     sync::{
         Arc,
@@ -12,7 +13,47 @@ use std::{
     },
 };
 
+use arrow::{array::ArrayData, record_batch::RecordBatch};
+
 use crate::contract::{ErrorKind, ServiceError};
+
+/// Count each backing allocation once within an Arrow batch, including
+/// slices and buffers shared by IPC-decoded columns. Preserve Arrow's
+/// per-array metadata accounting and retain the full allocation capacity.
+pub(crate) fn batch_memory_size(batch: &RecordBatch) -> usize {
+    fn buffers(data: &ArrayData, allocations: &mut HashMap<usize, usize>) {
+        for buffer in data
+            .buffers()
+            .iter()
+            .chain(data.nulls().map(|nulls| nulls.buffer()))
+        {
+            let capacity = buffer
+                .capacity()
+                .max(buffer.ptr_offset().saturating_add(buffer.len()));
+            let size = allocations
+                .entry(buffer.data_ptr().as_ptr() as usize)
+                .or_default();
+            *size = (*size).max(capacity);
+        }
+        for child in data.child_data() {
+            buffers(child, allocations);
+        }
+    }
+
+    let mut allocations = HashMap::new();
+    let mut metadata = 0usize;
+    for array in batch.columns() {
+        metadata = metadata.saturating_add(
+            array
+                .get_array_memory_size()
+                .saturating_sub(array.get_buffer_memory_size()),
+        );
+        buffers(&array.to_data(), &mut allocations);
+    }
+    allocations
+        .into_values()
+        .fold(metadata, usize::saturating_add)
+}
 
 #[derive(Debug)]
 pub(crate) struct EncodedLimitExceeded;
@@ -268,6 +309,34 @@ impl io::Write for BudgetedWriter {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn batch_memory_counts_shared_ipc_allocations_once() {
+        use arrow::{
+            array::{ArrayRef, Int64Array},
+            ipc::{reader::StreamReader, writer::StreamWriter},
+        };
+
+        let array: ArrayRef = Arc::new(Int64Array::from_iter_values(0..8192));
+        let batch =
+            RecordBatch::try_from_iter(vec![("left", array.clone()), ("right", array)]).unwrap();
+        let shared = batch_memory_size(&batch);
+        assert!(shared >= 8192 * 8);
+        assert!(shared < batch.get_array_memory_size());
+
+        let mut writer = StreamWriter::try_new(Vec::new(), &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        let ipc = writer.into_inner().unwrap();
+        let decoded = StreamReader::try_new(std::io::Cursor::new(ipc), None)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch, decoded);
+        let memory = batch_memory_size(&decoded);
+        assert!(memory >= 2 * 8192 * 8);
+        assert!(memory < decoded.get_array_memory_size());
+    }
 
     #[test]
     fn streaming_writer_reserves_actual_capacity_and_releases_transport_bytes() {

@@ -12,7 +12,7 @@ default = ["embedded"]
 embedded = [
     "dep:datafusion", "dep:iceberg", "dep:iceberg-catalog-glue",
     "dep:iceberg-catalog-rest", "dep:iceberg-datafusion", "dep:iceberg-storage-opendal",
-    "dep:lapin", "dep:libc", "dep:opentelemetry-appender-tracing",
+    "dep:foyer", "dep:sha2", "dep:lapin", "dep:libc", "dep:opentelemetry-appender-tracing",
     "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-subscriber",
     "dep:opendal", "dep:typetag",
     "uuid/v4", "dep:windows-sys", "monitor",
@@ -33,8 +33,9 @@ arrow = { version = "58.4", default-features = false, features = ["ipc", "json"]
 arrow-flight = "58.4"
 arrow-select = "58.4"
 axum = { version = "0.8", features = ["http2", "ws"] }
-bytes = "1"
+bytes = { version = "1", features = ["serde"] }
 datafusion = { version = "54", optional = true }
+foyer = { version = "0.22.6", optional = true, features = ["serde"] }
 futures = "0.3"
 http-body-util = "0.1"
 iceberg = { version = "0.11", optional = true }
@@ -53,6 +54,7 @@ prost = "0.14"
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+sha2 = { version = "0.10", optional = true }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tonic = "0.14"

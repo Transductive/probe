@@ -76,6 +76,10 @@ services:
       PROBE_POOL_SIZE: 2
       PROBE_ENGINE_CPU_THREADS: 1
       PROBE_INLINE_ROWS: 100
+      # Force the multi-batch cache smoke result to span both Foyer tiers.
+      PROBE_QUERY_CACHE_MEMORY_BYTES: 8388608
+      PROBE_QUERY_CACHE_DISK_BYTES: 67108864
+      PROBE_QUERY_CACHE_DIR: /var/lib/probe/query-cache
       PROBE_STORAGE_BREAKER_FAILURES: 1
       PROBE_STORAGE_BREAKER_COOLDOWN_MS: 3000
       PROBE_STORAGE_CALL_TIMEOUT_MS: 3000

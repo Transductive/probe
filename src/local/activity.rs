@@ -21,7 +21,11 @@ use uuid::Uuid;
 
 use super::profile::{ProfileStore, QueryProfile};
 use super::query_tracing::{SpanScope, parent_context, trace_identity};
-use crate::contract::{DeliveryChannel, QueryClient, WorkloadCounters};
+pub(super) use crate::contract::QueryStatus;
+use crate::contract::{
+    CachePopulation, CacheRejectionReason, CacheStatus, DeliveryChannel, DeliveryStatus,
+    QueryClient, QueryProgress, WorkloadCounters,
+};
 
 const ACTIVE_DISPLAY_LIMIT: usize = 128;
 const EVENT_CAPACITY: usize = 1024;
@@ -80,20 +84,6 @@ pub struct QueryDetail {
     trace_sampled: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QueryStatus {
-    Received,
-    Queued,
-    Planning,
-    Streaming,
-    AwaitingCursor,
-    Completed,
-    Failed,
-    Cancelled,
-    Rejected,
-}
-
 impl QueryStatus {
     fn terminal(self) -> bool {
         matches!(
@@ -101,18 +91,6 @@ impl QueryStatus {
             Self::Completed | Self::Failed | Self::Cancelled | Self::Rejected
         )
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum DeliveryStatus {
-    NotStarted,
-    Pending,
-    AwaitingCursor,
-    Streaming,
-    Completed,
-    Interrupted,
-    Abandoned,
 }
 
 impl DeliveryStatus {
@@ -196,6 +174,8 @@ pub struct QueryActivity {
     backend_uuid: Uuid,
     transport: &'static str,
     metadata_only: bool,
+    cache_hit: bool,
+    cache: CachePopulation,
     catalog: String,
     database: String,
     status: QueryStatus,
@@ -396,6 +376,7 @@ impl ActivityLog {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn begin(
         self: &Arc<Self>,
         backend_uuid: Uuid,
@@ -404,10 +385,12 @@ impl ActivityLog {
         database: &str,
         sql: &str,
         mut client: QueryClient,
+        cache: CachePopulation,
     ) -> QueryTrace {
         let now = now_ms();
+        let cache_hit = cache.status == CacheStatus::Hit;
         let metadata_only = transport.ends_with("_schema");
-        if !metadata_only {
+        if !metadata_only && !cache_hit {
             let bucket = crate::contract::stable_fingerprint(&[catalog, database, sql.trim()])
                 as usize
                 % self.query_mix.len();
@@ -427,6 +410,7 @@ impl ActivityLog {
                 KeyValue::new("probe.query.id", id.clone()),
                 KeyValue::new("probe.backend.uuid", backend_uuid.to_string()),
                 KeyValue::new("probe.transport", transport),
+                KeyValue::new("probe.query.cache_hit", cache_hit),
                 KeyValue::new(
                     "probe.catalog",
                     catalog.chars().take(128).collect::<String>(),
@@ -446,6 +430,8 @@ impl ActivityLog {
             backend_uuid,
             transport: transport.strip_suffix("_schema").unwrap_or(transport),
             metadata_only,
+            cache_hit,
+            cache,
             catalog: catalog.chars().take(128).collect(),
             database: database.chars().take(128).collect(),
             status: QueryStatus::Received,
@@ -480,7 +466,7 @@ impl ActivityLog {
             .lock()
             .unwrap()
             .insert(id, Arc::downgrade(&entry));
-        if !metadata_only {
+        if !metadata_only && !cache_hit {
             self.submitted.fetch_add(1, Ordering::Relaxed);
         }
         self.state(&entry.lock().unwrap());
@@ -492,6 +478,24 @@ impl ActivityLog {
             finished: false,
             progress: Progress::default(),
         }
+    }
+
+    pub fn begin_cached(
+        self: &Arc<Self>,
+        backend_uuid: Uuid,
+        call: crate::contract::QueryCall,
+    ) -> QueryTrace {
+        let mut cache = CachePopulation::requested(call.request.cache);
+        cache.status = CacheStatus::Hit;
+        self.begin(
+            backend_uuid,
+            call.origin.as_str(),
+            &call.request.catalog,
+            &call.request.database,
+            &call.request.sql,
+            call.client,
+            cache,
+        )
     }
 
     pub fn expire_history(&self) {
@@ -523,11 +527,15 @@ impl ActivityLog {
         recent.truncate(self.history.capacity);
     }
 
-    // The caller holds the entry lock. Both execution and delivery can finish
-    // first. Publish the terminal record exactly once, starting history TTL
-    // when neither owns live work anymore.
+    // The caller holds the entry lock. Execution, delivery, and cache capture
+    // can settle independently. Start history TTL only after all three have
+    // settled, and retain the terminal record exactly once.
     fn finalize_if_done(&self, entry: &mut QueryActivity, query: &Arc<Mutex<QueryActivity>>) {
-        if entry.finalized || !entry.status.terminal() || entry.delivery_status.active() {
+        if entry.finalized
+            || !entry.status.terminal()
+            || entry.delivery_status.active()
+            || entry.cache.status == CacheStatus::Pending
+        {
             return;
         }
         entry.finalized = true;
@@ -594,16 +602,31 @@ impl ActivityLog {
         }
     }
 
-    pub fn detail(&self, id: &str) -> Option<QueryDetail> {
+    fn query_entry(&self, id: &str) -> Option<Arc<Mutex<QueryActivity>>> {
         let active = self.active.lock().unwrap().get(id).and_then(Weak::upgrade);
-        let entry = active.or_else(|| {
+        active.or_else(|| {
             let mut recent = self.recent.lock().unwrap();
             self.expire_locked(&mut recent);
             recent
                 .iter()
                 .find(|entry| entry.id == id)
                 .map(|entry| entry.query.clone())
-        })?;
+        })
+    }
+
+    pub fn status(&self, id: &str) -> Option<QueryProgress> {
+        let entry = self.query_entry(id)?;
+        let query = entry.lock().unwrap();
+        Some(QueryProgress {
+            query_id: query.id.clone(),
+            status: query.status,
+            delivery_status: query.delivery_status,
+            cache: query.cache,
+        })
+    }
+
+    pub fn detail(&self, id: &str) -> Option<QueryDetail> {
+        let entry = self.query_entry(id)?;
         let query = entry.lock().unwrap().clone();
         let input = query.input.clone()?;
         Some(QueryDetail {
@@ -668,6 +691,10 @@ impl QueryTrace {
 
     pub fn id(&self) -> String {
         self.entry.lock().unwrap().id.clone()
+    }
+
+    pub fn cache_population(&self) -> CachePopulation {
+        self.entry.lock().unwrap().cache
     }
 
     pub fn cancellation(&self) -> CancellationToken {
@@ -754,8 +781,10 @@ impl QueryTrace {
         entry.rows += rows;
         entry.batches += 1;
         entry.updated_at_ms = now_ms();
-        self.log.rows.fetch_add(rows, Ordering::Relaxed);
-        self.log.batches.fetch_add(1, Ordering::Relaxed);
+        if !entry.cache_hit {
+            self.log.rows.fetch_add(rows, Ordering::Relaxed);
+            self.log.batches.fetch_add(1, Ordering::Relaxed);
+        }
         if self.progress.record(rows, 1)
             && let Some((rows, batches)) = self.progress.take()
         {
@@ -798,7 +827,14 @@ impl QueryTrace {
             _ => &self.log.cancelled,
         };
         let mut entry = self.entry.lock().unwrap();
-        if !entry.metadata_only {
+        if status != QueryStatus::Completed {
+            entry.cache.reject(if status == QueryStatus::Cancelled {
+                CacheRejectionReason::Cancelled
+            } else {
+                CacheRejectionReason::QueryFailed
+            });
+        }
+        if !entry.metadata_only && !entry.cache_hit {
             counter.fetch_add(1, Ordering::Relaxed);
         }
         if let Some((rows, batches)) = self.progress.take() {
@@ -841,7 +877,62 @@ pub struct DeliveryTrace {
     finished: bool,
 }
 
+// Population follows the consumer-owned capture, which may settle after the
+// engine has reached EOF. Its guard prevents abandoned or interrupted captures
+// from leaving a permanently pending status in the retained query history.
+pub(super) struct CacheTrace {
+    log: Arc<ActivityLog>,
+    entry: Arc<Mutex<QueryActivity>>,
+}
+
+impl CacheTrace {
+    pub fn pending(&self) -> bool {
+        self.entry.lock().unwrap().cache.status == CacheStatus::Pending
+    }
+
+    pub fn finish(&self, result: Result<(), CacheRejectionReason>) {
+        let mut entry = self.entry.lock().unwrap();
+        if entry.cache.status != CacheStatus::Pending {
+            return;
+        }
+        match result {
+            Ok(()) => entry.cache.status = CacheStatus::Stored,
+            Err(reason) => entry.cache.reject(reason),
+        }
+        entry.updated_at_ms = now_ms();
+        self.log.state(&entry);
+        self.log.finalize_if_done(&mut entry, &self.entry);
+    }
+}
+
+impl Drop for CacheTrace {
+    fn drop(&mut self) {
+        let cancelled = self
+            .entry
+            .lock()
+            .unwrap()
+            .input
+            .as_ref()
+            .is_some_and(|input| input.cancellation.is_cancelled());
+        self.finish(Err(if cancelled {
+            CacheRejectionReason::Cancelled
+        } else {
+            CacheRejectionReason::IncompleteResult
+        }));
+    }
+}
+
 impl DeliveryTrace {
+    pub fn cache_population(&self) -> CachePopulation {
+        self.entry.lock().unwrap().cache
+    }
+
+    pub(super) fn cache_trace(&self) -> Option<CacheTrace> {
+        (self.cache_population().status == CacheStatus::Pending).then(|| CacheTrace {
+            log: self.log.clone(),
+            entry: self.entry.clone(),
+        })
+    }
     pub fn begin(&mut self, channel: DeliveryChannel) {
         if self.finished {
             return;
@@ -1031,6 +1122,38 @@ impl Drop for QueryTrace {
 mod tests {
     use super::*;
 
+    #[test]
+    fn completed_query_retains_pending_population_until_it_settles() {
+        let log = Arc::new(ActivityLog::new(HistoryConfig::default()));
+        let mut query = log.begin(
+            Uuid::new_v4(),
+            "http",
+            "local",
+            "public",
+            "select 1",
+            QueryClient::default(),
+            CachePopulation::requested(crate::contract::QueryCacheOptions {
+                ttl_seconds: Some(300),
+                bypass: false,
+            }),
+        );
+        let mut delivery = query.delivery_trace();
+        let capture = delivery.cache_trace().unwrap();
+        query.finish(QueryStatus::Completed);
+        delivery.finish(DeliveryChannel::Http);
+        assert_eq!(
+            log.status(&query.id()).unwrap().cache.status,
+            CacheStatus::Pending
+        );
+        assert_eq!(log.snapshot().history.retained_completed, 0);
+        capture.finish(Ok(()));
+        drop(capture);
+        let status = log.status(&query.id()).unwrap();
+        assert_eq!(status.status, QueryStatus::Completed);
+        assert_eq!(status.cache.status, CacheStatus::Stored);
+        assert_eq!(log.snapshot().history.retained_completed, 1);
+    }
+
     #[tokio::test]
     async fn history_limits_completed_entries_independently_of_active_queries() {
         let log = Arc::new(ActivityLog::new(HistoryConfig {
@@ -1045,6 +1168,7 @@ mod tests {
                 "public",
                 "select 1",
                 QueryClient::default(),
+                CachePopulation::default(),
             )
         };
         let mut active = begin();
@@ -1078,6 +1202,7 @@ mod tests {
             "public",
             "select 1",
             QueryClient::default(),
+            CachePopulation::default(),
         );
         assert!(log.detail(&query.id()).is_some());
         query.finish(QueryStatus::Completed);
@@ -1098,6 +1223,7 @@ mod tests {
             "public",
             "select 1",
             QueryClient::default(),
+            CachePopulation::default(),
         );
         let delivery = query.delivery_trace();
         delivery.mark_cursor(true);
@@ -1127,6 +1253,7 @@ mod tests {
                 "public",
                 "select 1",
                 QueryClient::default(),
+                CachePopulation::default(),
             )
         };
         let mut query = begin();

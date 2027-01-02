@@ -375,6 +375,12 @@ function PoolResources({ snapshot }: { snapshot: AdminSnapshot }) {
         <div className="resource-section-title"><MemoryStick size={14} /> Shared Process &amp; OS Memory <Info size={12} className="resource-info" aria-label="Memory views overlap. The Rust heap, mapped pages, caches and reservations have different accounting and should not be added together." /></div>
         <dl className="pool-memory-details">
           {memoryViews.map(([label, value]) => <ResourceReading key={label} label={label} value={resourceBytes(value)} />)}
+          {snapshot.query_cache?.enabled && <>
+            <ResourceReading label="Query Cache Memory" value={`${resourceBytes(snapshot.query_cache.memory_bytes)} / ${resourceLimit(snapshot.query_cache.memory_limit_bytes)}`} />
+            <ResourceReading label="Query Cache Disk Limit" value={snapshot.query_cache.disk_limit_bytes ? resourceLimit(snapshot.query_cache.disk_limit_bytes) : "Disabled"} />
+            <ResourceReading label="Query Cache Hits / Misses" value={`${format.format(snapshot.query_cache.hits)} / ${format.format(snapshot.query_cache.misses)}`} />
+            <ResourceReading label="Cached Queries / Batches" value={`${format.format(snapshot.query_cache.tracked_entries)} / ${format.format(snapshot.query_cache.tracked_batches ?? 0)}`} />
+          </>}
         </dl>
         <div className="resource-note" title="Rust heap reports live allocator requests. RSS, mapped pages and the OS file cache are measured using different accounting; exact off-heap bytes are unavailable.">Shared Heap &amp; Off-Heap Views · Overlapping Measurements</div>
       </div>
@@ -519,7 +525,7 @@ function EventTrail({
                 </div>
                 <QueryTile query={event.query} onInspect={onInspect} />
                 <small>
-                  {event.query.engine_id !== null
+                  {event.query.cache_hit ? "Result Cache" : event.query.engine_id !== null
                     ? engineName(event.query.engine_id)
                     : transportName(event.query.transport)}
                   {event.kind !== "state"
@@ -562,7 +568,7 @@ export default function QueryFlow({
   const ingress = state("received");
   const admissionEvent = recent.find(
     (event) =>
-      event.kind === "state" &&
+      event.kind === "state" && !event.query.cache_hit &&
       ["received", "queued", "planning", "rejected"].includes(
         event.query.status,
       ),
@@ -603,6 +609,8 @@ export default function QueryFlow({
   const activeQueries = (traffic.active ?? traffic.recent).filter(isQueryActive);
   const awaitingDelivery = activeQueries.filter((query) => !activeStatuses.includes(query.status));
   const queued = activeQueries.filter((query) => query.status === "queued");
+  const cached = activeQueries.filter((query) => query.cache_hit);
+  const cacheHits = snapshot.query_cache?.enabled ? snapshot.query_cache.hits : 0;
   return (
     <section className="flow-panel">
       <div className="section-toolbar">
@@ -636,7 +644,7 @@ export default function QueryFlow({
                 <span className="tree-subtitle">Query Requests</span>
               </div>
               <div className="tree-heading-total">
-                <strong>{format.format(snapshot.workload ? snapshot.workload.counters.submitted + (snapshot.workload.metadata?.submitted ?? 0) : traffic.submitted)}</strong>
+                <strong>{format.format((snapshot.workload ? snapshot.workload.counters.submitted + (snapshot.workload.metadata?.submitted ?? 0) : traffic.submitted) + cacheHits)}</strong>
                 <span>Received</span>
                 {snapshot.workload?.counters.ingress_query_rejected !== undefined && <small>{format.format(snapshot.workload.counters.ingress_query_rejected)} Rejected at Ingress</small>}
                 {snapshot.workload?.metadata && <small>{format.format(snapshot.workload.metadata.active)} Metadata Active · {format.format(snapshot.workload.metadata.queued)} Queued</small>}
@@ -667,6 +675,10 @@ export default function QueryFlow({
                 );
               })}
             </div>
+            {snapshot.query_cache?.enabled && <div className="tree-cache-replay">
+              <span>Result Cache · {format.format(cacheHits)} Hits</span>
+              {cached.length > 0 && <div className="tree-tile-row">{cached.map((query) => <QueryTile key={query.id} query={query} onInspect={onInspect} />)}</div>}
+            </div>}
           </article>
           <Branches
             label="ingress"
@@ -677,7 +689,7 @@ export default function QueryFlow({
                 pulses: distinctQueries(
                   recent,
                   (event) =>
-                    event.kind === "state" && event.query.status === "received",
+                    event.kind === "state" && event.query.status === "received" && !event.query.cache_hit,
                 ),
               },
             ]}

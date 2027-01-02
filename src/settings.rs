@@ -11,8 +11,8 @@ use probe::{
     limits::ResultLimits,
     local::{
         AdmissionConfig, AdmissionQueueConfig, BackendResourceThresholds, CatalogPaths,
-        DataFusionConfig, EngineResources, LocalConfig, Policy, QueryLimits, RabbitMqConfig,
-        SaturationPolicy, SpillConfig,
+        DataFusionConfig, EngineResources, LocalConfig, Policy, QueryCacheConfig, QueryLimits,
+        RabbitMqConfig, SaturationPolicy, SpillConfig,
     },
 };
 
@@ -205,6 +205,28 @@ impl Settings {
                 cursor_capacity: env("PROBE_CURSOR_CAPACITY", 128_usize)?,
                 inline_rows: env("PROBE_INLINE_ROWS", 1000_usize)?,
                 inline_bytes: env("PROBE_INLINE_BYTES", 1024 * 1024_usize)?,
+                query_cache: QueryCacheConfig {
+                    memory_bytes: env(
+                        "PROBE_QUERY_CACHE_MEMORY_BYTES",
+                        QueryCacheConfig::default().memory_bytes,
+                    )?,
+                    disk_bytes: env("PROBE_QUERY_CACHE_DISK_BYTES", 0_usize)?,
+                    directory: std::env::var_os("PROBE_QUERY_CACHE_DIR")
+                        .filter(|path| !path.is_empty())
+                        .map(Into::into),
+                    max_entry_bytes: env(
+                        "PROBE_QUERY_CACHE_MAX_ENTRY_BYTES",
+                        QueryCacheConfig::default().max_entry_bytes,
+                    )?,
+                    max_entries: env(
+                        "PROBE_QUERY_CACHE_MAX_ENTRIES",
+                        QueryCacheConfig::default().max_entries,
+                    )?,
+                    max_ttl: Duration::from_secs(env(
+                        "PROBE_QUERY_CACHE_MAX_TTL_SECONDS",
+                        QueryCacheConfig::default().max_ttl.as_secs(),
+                    )?),
+                },
                 history: probe::local::HistoryConfig {
                     capacity: env("PROBE_QUERY_HISTORY_CAPACITY", 128_usize)?,
                     ttl: Some(Duration::from_secs(env(

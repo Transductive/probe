@@ -16,9 +16,14 @@ use crate::contract::{
 };
 use crate::limits::ResultBudget;
 
-use super::{LocalBackend, engine::EnginePool, results::Cursors};
+use super::{LocalBackend, engine::EnginePool, query_cache::QueryCache, results::Cursors};
 
-pub(super) fn snapshot(engines: &EnginePool, cursors: &Cursors, budget: &ResultBudget) -> Value {
+pub(super) fn snapshot(
+    engines: &EnginePool,
+    cursors: &Cursors,
+    budget: &ResultBudget,
+    query_cache: Option<&QueryCache>,
+) -> Value {
     let pool = engines.status();
     json!({
         "node_count": 1, "cluster_mode": "standalone", "policy": pool.policy,
@@ -27,6 +32,7 @@ pub(super) fn snapshot(engines: &EnginePool, cursors: &Cursors, budget: &ResultB
         "engines": pool.engines, "admission": pool.admission,
         "traffic": engines.activity(), "pending_cursors": cursors.pending(),
         "catalog_writes_in_flight": engines.catalogs().active_writes(),
+        "query_cache": query_cache.map_or_else(|| json!({"enabled": false}), QueryCache::snapshot),
         "result_memory": { "reserved_bytes": budget.used(), "limit_bytes": budget.limits.total_bytes,
             "batch_limit_bytes": budget.limits.batch_bytes, "cursor_limit_bytes": budget.limits.cursor_bytes,
             "encoded_limit_bytes": budget.limits.encoded_bytes },
@@ -50,7 +56,12 @@ impl AdminService for LocalBackend {
     }
 
     async fn snapshot(&self) -> ServiceResult<Value> {
-        Ok(snapshot(&self.pool, &self.cursors, &self.result_budget))
+        Ok(snapshot(
+            &self.pool,
+            &self.cursors,
+            &self.result_budget,
+            self.query_cache.as_deref(),
+        ))
     }
 
     async fn query_detail(&self, id: &str) -> ServiceResult<Value> {

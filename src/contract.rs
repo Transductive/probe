@@ -24,6 +24,197 @@ pub struct QueryRequest {
     pub database: String,
     /// Single read-only SQL statement.
     pub sql: String,
+    /// Optional query-result cache policy shared across all query transports.
+    #[serde(default)]
+    pub cache: QueryCacheOptions,
+}
+
+/// Client-selected policy for exact-query result caching.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct QueryCacheOptions {
+    /// On a miss, retain a successfully completed result for this many seconds.
+    /// An omitted TTL permits existing cache hits without populating the cache.
+    pub ttl_seconds: Option<u64>,
+    /// Skip cache lookup and insertion, even when a matching result exists.
+    #[serde(default)]
+    pub bypass: bool,
+}
+
+/// Per-query outcome of the optional result cache population attempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheStatus {
+    /// The caller did not request population and the query missed the cache.
+    #[default]
+    NotRequested,
+    /// The caller explicitly skipped cache lookup and population.
+    Bypassed,
+    /// The query is replaying a completed cached result.
+    Hit,
+    /// The query may publish a manifest on successful iterator exhaustion.
+    Pending,
+    /// The complete result manifest was successfully published.
+    Stored,
+    /// The requested population was not completed.
+    Rejected,
+}
+
+impl CacheStatus {
+    /// Stable protocol metadata value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRequested => "not_requested",
+            Self::Bypassed => "bypassed",
+            Self::Hit => "hit",
+            Self::Pending => "pending",
+            Self::Stored => "stored",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// Machine-readable cause of a rejected cache population attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheRejectionReason {
+    /// The backend's cache is disabled.
+    Disabled,
+    /// The complete result exceeds the combined cache tier capacity.
+    CapacityExhausted,
+    /// An individual schema or batch entry exceeds the encoded entry ceiling.
+    EntryTooLarge,
+    /// The shared result workspace budget could not accommodate the capture.
+    MemoryPressure,
+    /// Native IPC serialization or the cache capture worker failed.
+    EncodingFailed,
+    /// Foyer could not retain every required entry until manifest publication.
+    EvictedBeforeCompletion,
+    /// The catalog namespace changed during the capture.
+    CatalogChanged,
+    /// Another execution already published a valid result for the same key.
+    Superseded,
+    /// The query failed or was rejected before successful execution.
+    QueryFailed,
+    /// Query execution was cancelled.
+    Cancelled,
+    /// The iterator was abandoned before successful exhaustion.
+    IncompleteResult,
+    /// A schema-only request does not materialize a result.
+    SchemaOnly,
+}
+
+impl CacheRejectionReason {
+    /// Stable protocol metadata value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::CapacityExhausted => "capacity_exhausted",
+            Self::EntryTooLarge => "entry_too_large",
+            Self::MemoryPressure => "memory_pressure",
+            Self::EncodingFailed => "encoding_failed",
+            Self::EvictedBeforeCompletion => "evicted_before_completion",
+            Self::CatalogChanged => "catalog_changed",
+            Self::Superseded => "superseded",
+            Self::QueryFailed => "query_failed",
+            Self::Cancelled => "cancelled",
+            Self::IncompleteResult => "incomplete_result",
+            Self::SchemaOnly => "schema_only",
+        }
+    }
+}
+
+/// Cache population status, independent of SQL execution and result delivery.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CachePopulation {
+    /// Current or terminal cache population outcome.
+    pub status: CacheStatus,
+    /// Present when population was rejected.
+    pub reason: Option<CacheRejectionReason>,
+    /// Original client-requested TTL, if supplied.
+    pub requested_ttl_seconds: Option<u64>,
+}
+
+impl CachePopulation {
+    /// Initial state before a cache lookup or execution is attempted.
+    pub fn requested(options: QueryCacheOptions) -> Self {
+        let status = if options.bypass {
+            CacheStatus::Bypassed
+        } else if options.ttl_seconds.is_some() {
+            CacheStatus::Pending
+        } else {
+            CacheStatus::NotRequested
+        };
+        Self {
+            status,
+            reason: None,
+            requested_ttl_seconds: options.ttl_seconds,
+        }
+    }
+
+    /// Record rejection of a pending population attempt.
+    pub fn reject(&mut self, reason: CacheRejectionReason) {
+        if self.status == CacheStatus::Pending {
+            self.status = CacheStatus::Rejected;
+            self.reason = Some(reason);
+        }
+    }
+}
+
+/// Execution lifecycle reported by the query status endpoint and inspector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryStatus {
+    /// Request received by the backend.
+    Received,
+    /// Waiting for admission.
+    Queued,
+    /// Preparing the query plan.
+    Planning,
+    /// Producing or replaying result batches.
+    Streaming,
+    /// Waiting for a result cursor to be claimed.
+    AwaitingCursor,
+    /// Execution completed successfully.
+    Completed,
+    /// Execution failed.
+    Failed,
+    /// Execution was cancelled.
+    Cancelled,
+    /// Query was rejected before execution.
+    Rejected,
+}
+
+/// Delivery lifecycle separate from execution and cache population.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    /// No result delivery was initiated.
+    NotStarted,
+    /// Delivery awaits the transport.
+    Pending,
+    /// Waiting for cursor redemption.
+    AwaitingCursor,
+    /// Result is being delivered.
+    Streaming,
+    /// Result delivery completed.
+    Completed,
+    /// Delivery ended before successful completion.
+    Interrupted,
+    /// The cursor was abandoned.
+    Abandoned,
+}
+
+/// Lightweight client-visible status of an active or retained query.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct QueryProgress {
+    /// Unique query identifier returned by every query transport.
+    pub query_id: String,
+    /// Current execution state.
+    pub status: QueryStatus,
+    /// Current result delivery state.
+    pub delivery_status: DeliveryStatus,
+    /// Independent cache population outcome.
+    pub cache: CachePopulation,
 }
 
 /// Request attribution, fairness identity, and optional W3C trace propagation.
@@ -221,6 +412,10 @@ pub trait BatchSource: Send {
     fn is_cancelled(&self) -> bool {
         false
     }
+    /// Latest per-query cache outcome when the backend can update it in place.
+    fn cache_population(&self) -> Option<CachePopulation> {
+        None
+    }
     /// Mark the beginning of delivery on the claiming protocol.
     fn begin_delivery(&mut self, _channel: DeliveryChannel) {}
     /// Record successfully emitted rows and batches once per delivered chunk.
@@ -241,11 +436,15 @@ pub struct QueryBatches {
     /// Unique identity of the submitted query.
     pub query_id: String,
     /// Zero-based position of its engine in the current backend pool.
-    pub engine_id: usize,
+    pub engine_id: Option<usize>,
     /// Lifetime identity of the assigned engine.
-    pub engine_uuid: Uuid,
+    pub engine_uuid: Option<Uuid>,
     /// Lifetime identity of the backend owning the execution.
     pub backend_uuid: Uuid,
+    /// Whether the query was served from the shared result cache.
+    pub cache_hit: bool,
+    /// Cache population outcome when the batch iterator was opened.
+    pub cache: CachePopulation,
     /// Native Arrow output schema, shared by the returned batches.
     pub schema: SchemaRef,
     /// Exclusive owner of the demand-driven batch iterator.
@@ -258,11 +457,17 @@ pub struct QueryIdentity {
     /// Unique identity of the submitted query.
     pub query_id: String,
     /// Zero-based engine position within the backend pool.
-    pub engine_id: usize,
+    pub engine_id: Option<usize>,
     /// Engine UUID, stable for the lifetime of that engine instance.
-    pub engine_uuid: Uuid,
+    pub engine_uuid: Option<Uuid>,
     /// Backend UUID, stable for the lifetime of that backend instance.
     pub backend_uuid: Uuid,
+    /// Whether execution was satisfied by a cached result without an engine.
+    #[serde(default)]
+    pub cache_hit: bool,
+    /// Cache population outcome at the time this identity was captured.
+    #[serde(default)]
+    pub cache: CachePopulation,
 }
 
 /// Output schema obtained by planning without executing the batch iterator.
@@ -274,6 +479,11 @@ pub struct QuerySchema {
 }
 
 impl QueryBatches {
+    /// Latest available cache population state for this result.
+    pub fn cache_population(&self) -> CachePopulation {
+        self.source.cache_population().unwrap_or(self.cache)
+    }
+
     /// Copy the lightweight execution identity without consuming the source.
     pub fn identity(&self) -> QueryIdentity {
         QueryIdentity {
@@ -281,6 +491,8 @@ impl QueryBatches {
             engine_id: self.engine_id,
             engine_uuid: self.engine_uuid,
             backend_uuid: self.backend_uuid,
+            cache_hit: self.cache_hit,
+            cache: self.cache_population(),
         }
     }
 }
@@ -412,6 +624,13 @@ pub trait QueryService: Send + Sync {
     async fn claim_cursor(&self, token: &str) -> ServiceResult<QueryBatches>;
     /// Admit planning work and describe the output schema without producing rows.
     async fn schema(&self, call: QueryCall) -> ServiceResult<QuerySchema>;
+    /// Inspect a query's execution, delivery, and cache outcome by its ID.
+    async fn query_status(&self, _id: &str) -> ServiceResult<QueryProgress> {
+        Err(ServiceError::new(
+            ErrorKind::Unsupported,
+            "query status is unavailable",
+        ))
+    }
 }
 
 /// Supported Iceberg catalog connection types.

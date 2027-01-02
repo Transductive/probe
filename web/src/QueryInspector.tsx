@@ -115,7 +115,7 @@ export default function QueryInspector({
         if (controller.signal.aborted) return;
         setDetail(result);
         setError("");
-        if (isQueryActive(result.query)) timer = setTimeout(() => void refresh(), 1000);
+        if (isQueryActive(result.query) || result.query.cache?.status === "pending") timer = setTimeout(() => void refresh(), 1000);
       } catch (err) {
         if (controller.signal.aborted) return;
         setError(err instanceof Error ? err.message : "Unable to load query details.");
@@ -201,6 +201,7 @@ export default function QueryInspector({
                 Execution {formatEnumLabel(activity.status)}
               </span>
               {activity.metadata_only ? <span className="tag"><i /> Schema Only</span> : activity.delivery_status && <span className={`tag ${activity.delivery_status === "completed" ? "teal" : ["interrupted", "abandoned"].includes(activity.delivery_status) ? "red" : "amber"}`}><i /> Delivery {formatEnumLabel(activity.delivery_status)}</span>}
+              {activity.cache && <span className={`tag ${["hit", "stored"].includes(activity.cache.status) ? "teal" : activity.cache.status === "rejected" || activity.cache.status === "pending" ? "amber" : ""}`}><i /> Cache {formatEnumLabel(activity.cache.status)}</span>}
               <span className="mono muted">
                 {activity.catalog} / {activity.database}
               </span>
@@ -217,12 +218,17 @@ export default function QueryInspector({
               <div>
                 <dt>Engine</dt>
                 <dd title={activity.engine_uuid ?? undefined}>
-                  {activity.engine_id === null
+                  {activity.cache_hit ? "Result Cache" : activity.engine_id === null
                     ? "Unassigned"
                     : engineName(activity.engine_id)}
                   {activity.engine_uuid && <small className="mono muted"> · {activity.engine_uuid.slice(0, 8)}</small>}
                 </dd>
               </div>
+              {activity.cache && <>
+                <div><dt>Cache Population</dt><dd>{formatEnumLabel(activity.cache.status)}</dd></div>
+                {activity.cache.requested_ttl_seconds !== null && <div><dt>Requested Cache TTL</dt><dd>{number.format(activity.cache.requested_ttl_seconds)} s</dd></div>}
+                {activity.cache.reason && <div><dt>Cache Rejection Reason</dt><dd>{formatEnumLabel(activity.cache.reason)}</dd></div>}
+              </>}
               {activity.backend_uuid && <div><dt>Backend UUID</dt><dd className="mono" title={activity.backend_uuid}>{activity.backend_uuid}</dd></div>}
               {activity.engine_uuid && <div><dt>Engine UUID</dt><dd className="mono" title={activity.engine_uuid}>{activity.engine_uuid}</dd></div>}
               {detail?.trace_id && <div><dt>Trace ID{detail.trace_sampled ? "" : " (Unsampled)"}</dt><dd className="mono" title={detail.trace_id}>{detail.trace_id}</dd></div>}

@@ -227,6 +227,8 @@ export default function SqlWorkspace({ search }: { search: string }) {
     name: params.get("database") ?? draft.database,
   });
   const [revision, setRevision] = useState(0);
+  const [cacheMode, setCacheMode] = useState(draft.cache?.bypass ? "bypass" : draft.cache?.ttl_seconds ? "populate" : "existing");
+  const [cacheTtl, setCacheTtl] = useState(String(draft.cache?.ttl_seconds ?? 300));
   const [selected, setSelected] = useState(false);
   const [result, setResult] = useState<RunState>({
     status: "ready",
@@ -262,14 +264,18 @@ export default function SqlWorkspace({ search }: { search: string }) {
     revision,
   );
   const metadataError = catalogs.error || databases.error || tables.error;
+  const ttlValid = Number.isSafeInteger(Number(cacheTtl)) && Number(cacheTtl) > 0;
+  const cache = cacheMode === "bypass" ? { bypass: true }
+    : cacheMode === "populate" && ttlValid ? { ttl_seconds: Number(cacheTtl) } : undefined;
 
   useEffect(() => {
     draft = {
       catalog: catalog ?? catalogChoice,
       database: database ?? databaseChoice.name,
       sql,
+      cache: cacheMode === "bypass" ? { bypass: true } : cacheMode === "populate" && ttlValid ? { ttl_seconds: Number(cacheTtl) } : undefined,
     };
-  }, [catalog, database, catalogChoice, databaseChoice.name, sql]);
+  }, [catalog, database, catalogChoice, databaseChoice.name, sql, cacheMode, cacheTtl, ttlValid]);
 
   useEffect(() => () => active.current?.abort(), []);
 
@@ -280,10 +286,10 @@ export default function SqlWorkspace({ search }: { search: string }) {
   }
 
   async function run() {
-    if (active.current || !catalog || !database) return;
-    const statement = (editor.current?.query() ?? sql).trim();
-    if (!statement) return;
-    const query = { catalog, database, sql: statement };
+    if (active.current || !catalog || !database || (cacheMode === "populate" && !ttlValid)) return;
+    const statement = editor.current?.query() ?? sql;
+    if (!statement.trim()) return;
+    const query: SqlQuery = { catalog, database, sql: statement, cache };
     const controller = new AbortController();
     active.current = controller;
     setOperation("query");
@@ -375,7 +381,7 @@ export default function SqlWorkspace({ search }: { search: string }) {
     }
   }
 
-  const canRun = !!catalog && !!database && !!sql.trim() && !operation;
+  const canRun = !!catalog && !!database && !!sql.trim() && !operation && (cacheMode !== "populate" || ttlValid);
   const canExport = result.status === "complete" && !operation;
   const data = result.data;
   const statusIcon =
@@ -469,6 +475,20 @@ export default function SqlWorkspace({ search }: { search: string }) {
                 ))}
               </select>
             </label>
+            <label className="sql-select-field">
+              <span>Query Cache</span>
+              <select aria-label="Query Cache" value={cacheMode} onChange={(event) => setCacheMode(event.target.value)}>
+                <option value="existing">Use Existing Cache</option>
+                <option value="populate">Cache On Miss</option>
+                <option value="bypass">Bypass Cache</option>
+              </select>
+            </label>
+            {cacheMode === "populate" && (
+              <label className="sql-select-field">
+                <span>Cache TTL (Seconds)</span>
+                <input type="number" min={1} step={1} value={cacheTtl} onChange={(event) => setCacheTtl(event.target.value)} aria-invalid={!ttlValid} />
+              </label>
+            )}
             {metadataError && (
               <div className="sql-context-error" role="alert">
                 <CircleAlert size={15} /> {metadataError}
@@ -623,7 +643,7 @@ export default function SqlWorkspace({ search }: { search: string }) {
                   <Cpu size={14} /> Engine
                 </span>
                 <strong title={[data?.engineUuid, data?.backendUuid].filter(Boolean).join(" · ") || undefined}>
-                  {data?.engineId != null
+                  {data?.cacheHit ? "Cache Hit" : data?.engineId != null
                     ? `Engine ${String(data.engineId + 1).padStart(2, "0")}`
                     : "—"}
                 </strong>

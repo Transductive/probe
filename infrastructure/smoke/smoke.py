@@ -117,16 +117,24 @@ def query(sql, **options):
     return {"catalog": "polaris", "database": "smoke", "sql": sql, **options}
 
 
-def check_rows(batches, protocol):
+def check_rows(batches, protocol, *, cache_payload=False):
     ids = []
     batch_count = 0
+    payload_bytes = 0
     for batch in batches:
         batch_count += 1
         check(all(row["region"] == "hot" for row in batch), f"{protocol} returned the cold partition")
         ids.extend(row["id"] for row in batch)
+        if cache_payload:
+            for row in batch:
+                check(row["payload"] == str(row["id"]) * 128, f"{protocol} corrupted a cached payload")
+                payload_bytes += len(row["payload"])
     check(batch_count > 1, f"{protocol} did not stream multiple batches")
     check(len(ids) == len(EXPECTED) and set(ids) == EXPECTED, f"{protocol} returned incorrect IDs")
-    print(f"{protocol}: {len(ids):,} rows across {batch_count} batches")
+    if cache_payload:
+        check(payload_bytes > 8 * 1024 * 1024, f"{protocol} must exercise a result larger than one cache entry and the memory tier")
+    payload_description = f", {payload_bytes / (1024 * 1024):.2f} MiB payload" if cache_payload else ""
+    print(f"{protocol}: {len(ids):,} rows across {batch_count} batches{payload_description}")
 
 
 def verify_http():
@@ -231,6 +239,51 @@ def verify_subscription():
         socket.close()
 
 
+def verify_cache():
+    # A unique exact SQL key keeps repeat smoke runs independent of live TTLs.
+    sql = FILTERED.replace("SELECT id, region", "SELECT id, region, repeat(CAST(id AS VARCHAR), 128) AS payload")
+    sql += f" /* cache smoke {uuid.uuid4().hex} */"
+    endpoint = f"{PROBE}/v1/query"
+    with request(endpoint, query(sql, response_type="arrow", cache={"ttl_seconds": 300})) as response:
+        check(response.status == 202 and response.headers["x-probe-cache-hit"] == "false", "Initial scan must execute live")
+        check(response.headers["x-probe-cache-status"] == "pending", "Unconsumed cursor must have pending cache population")
+        original = json.load(response)
+        check(original["cache"]["status"] == "pending", "Cursor must report pending cache population")
+    status_url = f"{PROBE}/v1/queries/{original['query_id']}"
+    check(read_json(status_url)["cache"]["status"] == "pending", "Query status must report pending population")
+    with request(f"{PROBE}{original['cursor_url']}") as response:
+        check_rows((batch.to_pylist() for batch in pa.ipc.open_stream(response)), "HTTP cache population", cache_payload=True)
+    outcome = read_json(status_url)
+    check(outcome["status"] == "completed" and outcome["cache"] == {"status": "stored", "reason": None, "requested_ttl_seconds": 300}, f"Unexpected cache outcome: {outcome}")
+
+    # Replay the complete ordered manifest from both Foyer tiers across protocols.
+    before = read_json(f"{PROBE}/engines")["workload"]["counters"]["submitted"]
+    descriptor = flight.FlightDescriptor.for_command(json.dumps(query(sql)).encode())
+    options = flight.FlightCallOptions(timeout=30)
+    with flight.FlightClient("grpc://probe:50051") as client:
+        info = client.get_flight_info(descriptor, options)
+        reader = client.do_get(info.endpoints[0].ticket, options)
+        check_rows((chunk.data.to_pylist() for chunk in reader), "Arrow Flight cache replay", cache_payload=True)
+    after = read_json(f"{PROBE}/engines")["workload"]["counters"]["submitted"]
+    check(before == after, "Cache replay entered the engine pool")
+    cache = read_json(f"{PROBE}/v1/admin")["query_cache"]
+    check(cache["disk_write_bytes"] > 0 and cache["disk_read_bytes"] > 0, f"Expected Foyer disk spill and replay: {cache}")
+
+    with request(endpoint, query(sql, response_type="arrow", cache={"bypass": True})) as response:
+        check(response.headers["x-probe-cache-hit"] == "false", "Explicit bypass must execute live")
+        check(response.headers["x-probe-cache-status"] == "bypassed", "Bypass must be reported independently of execution")
+        bypassed = json.load(response)
+    with request(f"{PROBE}{bypassed['cursor_url']}") as response:
+        check_rows((batch.to_pylist() for batch in pa.ipc.open_stream(response)), "HTTP cache bypass", cache_payload=True)
+    with request(endpoint, query(sql, response_type="arrow")) as response:
+        check(response.headers["x-probe-cache-hit"] == "true", "Bypass must preserve the cached result")
+        check(response.headers["x-probe-cache-status"] == "hit", "Replay must report cache hit")
+        cached = json.load(response)
+        check(cached["query_id"] != original["query_id"] and cached["engine_id"] is None, "Cache hit must have a new identity without an engine")
+    with request(f"{PROBE}{cached['cursor_url']}") as response:
+        check_rows((batch.to_pylist() for batch in pa.ipc.open_stream(response)), "HTTP cache replay", cache_payload=True)
+
+
 def verify_pruning():
     # Remove only the cold data object in this disposable fixture. A scan that
     # actually opens it will fail while the hot partition remains readable.
@@ -262,6 +315,7 @@ def verify():
     verify_http()
     verify_flight()
     verify_subscription()
+    verify_cache()
     verify_pruning()
     limited = read_json(f"{PROBE}/v1/query", query(FILTERED + " LIMIT 1"))
     check(len(limited["rows"]) == 1 and limited["rows"][0]["region"] == "hot" and limited["rows"][0]["id"] in EXPECTED, "Pushed-down Iceberg limit returned incorrect records")

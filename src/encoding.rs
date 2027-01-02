@@ -12,7 +12,8 @@ use std::{
 };
 
 use crate::limits::{
-    BudgetedWriter, EncodedLimitExceeded, Reservation, ResultBudget, is_encoded_limit,
+    BudgetedWriter, EncodedLimitExceeded, Reservation, ResultBudget, batch_memory_size,
+    is_encoded_limit,
 };
 use anyhow::Result;
 use arrow::{
@@ -390,7 +391,7 @@ pub(crate) fn json_rows(
     limit: usize,
     budget: Arc<ResultBudget>,
 ) -> Result<EncodedRows> {
-    let workspace = budget.reserve_batch(batch.get_array_memory_size())?;
+    let workspace = budget.reserve_batch(batch_memory_size(batch))?;
     let mut writer = WriterBuilder::new()
         .with_explicit_nulls(true)
         .with_encoder_factory(Arc::new(JsonEncoderFactory))
@@ -496,7 +497,7 @@ pub(crate) fn measure_json(
     }
     // The buffered Arrow batch already has its own reservation. Charge
     // encoder workspace for just this batch and reuse a single row buffer.
-    let _workspace = budget.reserve_batch(batch.get_array_memory_size())?;
+    let _workspace = budget.reserve_batch(batch_memory_size(batch))?;
     let batch = json_batch(batch)?;
     let field = Arc::new(Field::new_struct(
         "",

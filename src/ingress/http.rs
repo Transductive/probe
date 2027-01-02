@@ -28,7 +28,7 @@ use crate::{
         QueryRequest,
     },
     encoding::{arrow_chunk, fit_chunk, fit_ipc_chunk, ndjson},
-    limits::{BudgetedWriter, ResultBudget},
+    limits::{BudgetedWriter, ResultBudget, batch_memory_size},
 };
 
 use super::{
@@ -58,6 +58,7 @@ pub(super) fn router(state: IngressState) -> Router {
         .merge(graphql::router(state.clone()))
         .route("/health", get(health))
         .route("/v1/query", post(submit))
+        .route("/v1/queries/{id}", get(query_status))
         .route(
             "/v1/cursors/{id}",
             get(cursor)
@@ -74,6 +75,16 @@ pub(super) fn router(state: IngressState) -> Router {
         .route("/v1/admin/queries/{id}/cancel", post(cancel_query))
         .route("/docs", get(|| async { Redirect::temporary("/#/docs") }))
         .with_state(state)
+}
+
+async fn query_status(State(state): State<IngressState>, Path(id): Path<String>) -> Response {
+    let Ok(id) = Uuid::parse_str(&id) else {
+        return failure(StatusCode::BAD_REQUEST, "invalid query UUID");
+    };
+    match state.queries.query_status(&id.to_string()).await {
+        Ok(status) => ([(header::CACHE_CONTROL, "no-store")], Json(status)).into_response(),
+        Err(error) => http_error(error),
+    }
 }
 
 async fn submit(
@@ -321,7 +332,7 @@ fn stream_response(
                 while offset < batch.num_rows() {
                     let source = batch.clone();
                     let encoding_budget = budget.clone();
-                    let workspace = budget.reserve_batch(batch.get_array_memory_size()).map_err(std::io::Error::other)?;
+                    let workspace = budget.reserve_batch(batch_memory_size(&batch)).map_err(std::io::Error::other)?;
                     let (data, rows) = tokio::task::spawn_blocking(move || {
                         let _workspace = workspace;
                         fit_ipc_chunk(&source, offset, preferred, &encoding_budget, |slice| arrow_chunk(slice, encoding_budget.clone()))
@@ -357,7 +368,7 @@ fn stream_response(
                 let mut preferred = batch.num_rows();
                 while offset < batch.num_rows() {
                     let source = batch.clone();
-                    let workspace = budget.reserve_batch(batch.get_array_memory_size()).map_err(std::io::Error::other)?;
+                    let workspace = budget.reserve_batch(batch_memory_size(&batch)).map_err(std::io::Error::other)?;
                     let encoding_budget = budget.clone();
                     let (data, rows) = tokio::task::spawn_blocking(move || {
                         let _workspace = workspace;
@@ -387,12 +398,35 @@ fn stream_response(
 
 fn with_query_headers(mut response: Response, identity: &QueryIdentity) -> Response {
     for (name, value) in [
-        ("x-probe-query-id", identity.query_id.clone()),
-        ("x-probe-engine-id", identity.engine_id.to_string()),
-        ("x-probe-engine-uuid", identity.engine_uuid.to_string()),
-        ("x-probe-backend-uuid", identity.backend_uuid.to_string()),
+        ("x-probe-query-id", Some(identity.query_id.clone())),
+        (
+            "x-probe-engine-id",
+            identity.engine_id.map(|id| id.to_string()),
+        ),
+        (
+            "x-probe-engine-uuid",
+            identity.engine_uuid.map(|id| id.to_string()),
+        ),
+        (
+            "x-probe-backend-uuid",
+            Some(identity.backend_uuid.to_string()),
+        ),
+        ("x-probe-cache-hit", Some(identity.cache_hit.to_string())),
+        (
+            "x-probe-cache-status",
+            Some(identity.cache.status.as_str().to_owned()),
+        ),
+        (
+            "x-probe-cache-rejection-reason",
+            identity
+                .cache
+                .reason
+                .map(|reason| reason.as_str().to_owned()),
+        ),
     ] {
-        if let Ok(value) = value.parse() {
+        if let Some(value) = value
+            && let Ok(value) = value.parse()
+        {
             response.headers_mut().insert(name, value);
         }
     }

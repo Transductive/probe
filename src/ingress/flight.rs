@@ -26,7 +26,8 @@ use crate::contract::{
 use crate::{
     encoding::fit_ipc_chunk,
     limits::{
-        EncodedLimitExceeded, Reservation, ResultBudget, ResultLimits, hold_bytes, is_encoded_limit,
+        EncodedLimitExceeded, Reservation, ResultBudget, ResultLimits, batch_memory_size,
+        hold_bytes, is_encoded_limit,
     },
 };
 
@@ -205,11 +206,35 @@ fn with_query_metadata<T>(
     identity: &QueryIdentity,
 ) -> Result<Response<T>, Status> {
     for (name, value) in [
-        ("x-probe-query-id", identity.query_id.clone()),
-        ("x-probe-engine-id", identity.engine_id.to_string()),
-        ("x-probe-engine-uuid", identity.engine_uuid.to_string()),
-        ("x-probe-backend-uuid", identity.backend_uuid.to_string()),
+        ("x-probe-query-id", Some(identity.query_id.clone())),
+        (
+            "x-probe-engine-id",
+            identity.engine_id.map(|id| id.to_string()),
+        ),
+        (
+            "x-probe-engine-uuid",
+            identity.engine_uuid.map(|id| id.to_string()),
+        ),
+        (
+            "x-probe-backend-uuid",
+            Some(identity.backend_uuid.to_string()),
+        ),
+        ("x-probe-cache-hit", Some(identity.cache_hit.to_string())),
+        (
+            "x-probe-cache-status",
+            Some(identity.cache.status.as_str().to_owned()),
+        ),
+        (
+            "x-probe-cache-rejection-reason",
+            identity
+                .cache
+                .reason
+                .map(|reason| reason.as_str().to_owned()),
+        ),
     ] {
+        let Some(value) = value else {
+            continue;
+        };
         response.metadata_mut().insert(
             name,
             value
@@ -337,7 +362,7 @@ impl FlightService for Flight {
             drop(schema_guard);
             while let Some(batch) = batches.source.next().await {
                 let batch = batch.map_err(query_error)?;
-                let size = batch.get_array_memory_size();
+                let size = batch_memory_size(&batch);
                 let _batch = budget.reserve_batch(size).map_err(query_error)?;
                 let target = budget.limits.encoded_bytes.min(2 * 1024 * 1024);
                 let chunks = size.div_ceil(target).max(1);

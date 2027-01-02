@@ -1,6 +1,6 @@
 # Service Boundaries
 
-Probe runs as a modular monolith by default. [The binary](../src/main.rs) wires the HTTP, GraphQL, and Flight [ingress](../src/ingress/mod.rs) to the [embedded backend](../src/local/mod.rs). The ingress accepts separate [query, catalog, and admin service ports](../src/contract.rs). It handles public routes, protocol errors, Arrow encoding, and client metadata. The embedded backend owns admission, engine routing, query deadlines, cursor storage, and Iceberg catalog clients.
+Probe runs as a modular monolith by default. [The binary](../src/main.rs) wires the HTTP, GraphQL, and Flight [ingress](../src/ingress/mod.rs) to the [embedded backend](../src/local/mod.rs). The ingress accepts separate [query, catalog, and admin service ports](../src/contract.rs). It handles public routes, protocol errors, Arrow encoding, and client metadata. The embedded backend owns the Foyer result cache, admission, engine routing, query deadlines, cursor storage, and Iceberg catalog clients. Cache hits precede engine admission. A cacheable execution inserts each uncompressed Arrow IPC batch into Foyer as it is consumed and publishes an ordered query manifest at successful completion.
 
 The ingress library builds without the `embedded` feature, which removes DataFusion and the Iceberg catalog SDKs from its dependency tree. The query port exchanges Arrow schemas and pull-based batch sources. Dropping a batch source is the cancellation boundary. Cursor claims are asynchronous and use a shared opaque token across HTTP and Flight.
 
@@ -19,6 +19,7 @@ Run `mise run docs` and open `target/rustdoc/probe/index.html` to browse the ser
 | Engine lifecycle and admission | [src/local/engine.rs](../src/local/engine.rs) |
 | FIFO queue implementations | [src/local/admission/mod.rs](../src/local/admission/mod.rs) |
 | Preview and cursor ownership | [src/local/results.rs](../src/local/results.rs) |
+| Exact-query cache and TTL index | [src/local/query_cache.rs](../src/local/query_cache.rs) |
 | Catalog management and recovery | [src/local/catalog.rs](../src/local/catalog.rs) |
 | Storage request backpressure | [src/local/storage_io.rs](../src/local/storage_io.rs) |
 | Fleet observations and scaling | [src/ingress/backend_monitor.rs](../src/ingress/backend_monitor.rs) |
