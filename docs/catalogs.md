@@ -50,6 +50,8 @@ Register a catalog using the same configuration object as in the boot file. Prob
 
 Catalog listings include names, kinds, and sources without returning connection properties. SQL planning uses the supplied catalog and database and loads only referenced Iceberg tables directly. Explicit metadata exploration can enumerate tables.
 
+Inspect the Iceberg metadata of any accessible table using SQL. See [Iceberg metadata tables](iceberg-metadata.md) for snapshot selection, file statistics, and analytical examples.
+
 Catalog management has a separate concurrency ceiling (`PROBE_CATALOG_MAX_CONCURRENT_REQUESTS`, default 8) and timeout (`PROBE_CATALOG_TIMEOUT_MS`, default 30000).
 
 Runtime catalog registrations that fail to connect at startup remain listed with `ready: false`. Other catalogs remain usable. Remove and re-register an unavailable catalog to reconnect. DELETE removes its persisted registration and the per-engine catalog clients. Existing Iceberg namespaces, tables and data remain intact. Boot and built-in catalogs are managed through startup configuration.

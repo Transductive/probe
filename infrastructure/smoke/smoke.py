@@ -292,6 +292,8 @@ def verify_pruning():
         cold_data = source.read()
     s3.delete_file(COLD_OBJECT)
     try:
+        metadata = read_json(f"{PROBE}/v1/query", query("SELECT count(*) AS n FROM events.files"))
+        check(metadata["rows"] == [{"n": 3}], "Metadata scan must succeed when a data file is missing")
         cold_scan = "SELECT id FROM events WHERE region = 'cold'"
         try:
             read_json(f"{PROBE}/v1/query", query(cold_scan))
@@ -317,9 +319,70 @@ def verify():
     verify_subscription()
     verify_cache()
     verify_pruning()
+    verify_metadata()
     limited = read_json(f"{PROBE}/v1/query", query(FILTERED + " LIMIT 1"))
     check(len(limited["rows"]) == 1 and limited["rows"][0]["region"] == "hot" and limited["rows"][0]["id"] in EXPECTED, "Pushed-down Iceberg limit returned incorrect records")
     print("Verified pushed-down Iceberg LIMIT with native batch iteration")
+
+
+def verify_metadata():
+    sql = "SELECT content, file_path, record_count, lower_bounds, split_offsets FROM events.files ORDER BY content, file_path"
+    http_result = read_json(f"{PROBE}/v1/query", query(sql))
+    rows = http_result["rows"]
+    check(len(rows) == 3 and rows[-1]["content"] == 1, "Wrong live data/delete file rows")
+    profile = read_json(f"{PROBE}/v1/admin/queries/{http_result['query_id']}")["profile"]
+    check(profile["finalized"] and "IcebergMetadataScan" in profile["physical_plan"], "Missing metadata execution profile")
+    check(not profile["iceberg_scans"], "Metadata scan should not execute a Parquet scan")
+    with flight.FlightClient("grpc://probe:50051") as client:
+        descriptor = flight.FlightDescriptor.for_command(json.dumps(query(sql)).encode())
+        info = client.get_flight_info(descriptor, flight.FlightCallOptions(timeout=30))
+        reader = client.do_get(info.endpoints[0].ticket, flight.FlightCallOptions(timeout=30))
+        table = reader.read_all()
+        check(table.num_rows == 3 and pa.types.is_map(table.schema.field("lower_bounds").type), "Flight did not preserve typed Iceberg bounds")
+        check(pa.types.is_binary(table.schema.field("lower_bounds").type.item_type), "Flight bounds must be binary")
+        check(table["record_count"].to_pylist() == [row["record_count"] for row in rows], "Flight metadata disagrees with HTTP")
+    socket = create_connection("ws://probe:8080/graphql", subprotocols=["graphql-transport-ws"], timeout=30)
+    try:
+        socket.send(json.dumps({"type": "connection_init"}))
+        check(json.loads(socket.recv())["type"] == "connection_ack", "GraphQL connection did not acknowledge")
+        socket.send(json.dumps({"id": "metadata", "type": "subscribe", "payload": {
+            "query": 'subscription Metadata($sql: String!) { sqlBatches(catalog: "polaris", database: "smoke", sql: $sql) { rows } }',
+            "variables": {"sql": sql},
+        }}))
+        delivered = []
+        while True:
+            message = json.loads(socket.recv())
+            if message["type"] == "complete":
+                break
+            if message["type"] == "ping":
+                socket.send(json.dumps({"type": "pong", "payload": message.get("payload")}))
+                continue
+            check(message["type"] == "next" and "errors" not in message["payload"], f"Metadata GraphQL error: {message}")
+            delivered.extend(message["payload"]["data"]["sqlBatches"]["rows"])
+        check(delivered == rows, "GraphQL metadata disagrees with HTTP")
+    finally:
+        socket.close()
+    limited = read_json(f"{PROBE}/v1/query", query("SELECT file_path FROM metadata_many.files LIMIT 1"))
+    profile = read_json(f"{PROBE}/v1/admin/queries/{limited['query_id']}")["profile"]
+    scan_metrics = next(operator["metrics"] for operator in profile["operators"] if operator["name"] == "IcebergMetadataScan")
+    check(next(metric["value"] for metric in scan_metrics if metric["name"] == "manifests_read") == 1, "Metadata LIMIT should not read the second manifest")
+    with request(f"{PROBE}/v1/query", query("SELECT file_path FROM metadata_many.files", response_type="arrow")) as response:
+        check(response.status == 202, "Large metadata result should be returned as a cursor")
+        cursor = json.load(response)["cursor_url"]
+    with request(f"{PROBE}{cursor}") as response:
+        batches = list(pa.ipc.open_stream(response))
+        check(sum(batch.num_rows for batch in batches) == 300, "Metadata cursor lost files")
+        check(len(batches) > 1, "Metadata cursor should deliver multiple Arrow batches")
+    pending = read_json(f"{PROBE}/v1/query", query("SELECT file_path FROM metadata_many.files"))
+    query_id = pending["query_id"]
+    read_json(f"{PROBE}/v1/admin/queries/{query_id}/cancel", {})
+    wait_until(lambda: read_json(f"{PROBE}/v1/admin/queries/{query_id}")["query"]["stop_reason"] == "user_cancelled")
+    try:
+        with request(f"{PROBE}{pending['cursor_url']}"):
+            raise RuntimeError("Cancelled metadata cursor remained redeemable")
+    except HTTPError:
+        pass
+    print("Verified metadata-only HTTP, Flight, and GraphQL, including binary bounds")
 
 
 def verify_glue():
@@ -362,6 +425,8 @@ def verify_glue():
     profile = read_json(f"{PROBE}/v1/admin/queries/{query_id}")["profile"]
     scan = profile["iceberg_scans"][0]
     check(scan["catalog"] == "glue_smoke" and scan["files_selected"] == 1 and scan["files_pruned"] == 1, f"Unexpected Glue scan provenance or pruning: {scan}")
+    metadata = read_json(f"{PROBE}/v1/query", {"catalog": "glue_smoke", "database": "smoke", "sql": "SELECT content, COUNT(*) AS n FROM events.files GROUP BY content ORDER BY content"})
+    check(metadata["rows"] == [{"content": 0, "n": 2}, {"content": 1, "n": 1}], "Glue metadata scan returned incorrect file counts")
     print("Verified Glue catalog registration, namespace and table discovery, Iceberg S3 reads, partition pruning, and position deletes with emulated AWS services")
 
 

@@ -2054,11 +2054,48 @@ async fn plan_query(
             .build(),
     );
     let state = context.state();
-    let statement =
-        state.sql_to_statement(&request.sql, &state.config().options().sql_parser.dialect)?;
+    let dialect = &state.config().options().sql_parser.dialect;
+    let mut fallback = false;
+    let mut statement = match state.sql_to_statement(&request.sql, dialect) {
+        Ok(statement) => statement,
+        Err(error)
+            if *dialect == datafusion::config::Dialect::Generic && request.catalog != "local" =>
+        {
+            // Generic SQL does not recognize Iceberg's Spark-style VERSION AS OF.
+            // Use the Databricks parser only for a metadata-specific version qualifier.
+            let Ok(statement) =
+                state.sql_to_statement(&request.sql, &datafusion::config::Dialect::Databricks)
+            else {
+                return Err(error.into());
+            };
+            fallback = true;
+            statement
+        }
+        Err(error) => return Err(error.into()),
+    };
     ensure!(
         matches!(statement, Statement::Statement(ref sql) if matches!(sql.as_ref(), ast::Statement::Query(_))),
         "only a single read-only SQL query is allowed"
+    );
+    let Statement::Statement(sql) = &mut statement else {
+        unreachable!()
+    };
+    let metadata_relations = super::iceberg_metadata::resolve(
+        sql,
+        &request.catalog,
+        &request.database,
+        state
+            .config()
+            .options()
+            .sql_parser
+            .enable_ident_normalization,
+    )?;
+    ensure!(
+        !fallback
+            || metadata_relations
+                .values()
+                .any(|relation| relation.used_version_clause()),
+        "metadata snapshot selection is required for VERSION AS OF"
     );
     let list_metadata = state.config().information_schema()
         && state
@@ -2074,6 +2111,7 @@ async fn plan_query(
             &request.catalog,
             &request.database,
             list_metadata,
+            metadata_relations,
         )
         .await?;
     context.register_catalog(&request.catalog, provider);

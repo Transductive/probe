@@ -21,6 +21,7 @@ mod catalog_service;
 mod engine;
 mod engine_config;
 mod engine_runtime;
+mod iceberg_metadata;
 mod profile;
 mod query_cache;
 mod query_tracing;

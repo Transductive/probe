@@ -103,6 +103,16 @@ services:
     depends_on:
       - probe
 
+  spark-metadata:
+    profiles: [spark]
+    image: probe-iceberg-smoke-spark
+    build:
+      context: .
+      target: spark
+    environment: *storage-env
+    depends_on:
+      - probe
+
   tempo:
     profiles: [tracing]
     image: grafana/tempo:2.10.11

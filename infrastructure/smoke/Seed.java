@@ -1,5 +1,7 @@
 import java.util.Map;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
@@ -38,6 +40,7 @@ public final class Seed {
           Types.NestedField.required(1, "id", Types.LongType.get()),
           Types.NestedField.required(2, "region", Types.StringType.get()));
       var spec = PartitionSpec.builderFor(schema).identity("region").build();
+      seedMetadataFixtures(catalog, schema, spec);
       var table = catalog.tableExists(EVENTS)
           ? catalog.loadTable(EVENTS)
           : catalog.createTable(EVENTS, schema, spec,
@@ -56,6 +59,7 @@ public final class Seed {
       var hot = writeData(table, factory, "hot", 0, 20_000);
       var cold = writeData(table, factory, "cold", 20_000, 32);
       table.newAppend().appendFile(hot).appendFile(cold).commit();
+      long baseline = table.currentSnapshot().snapshotId();
 
       var deletePath = table.location() + "/data/region=hot/delete.parquet";
       var delete = factory.newPositionDeleteWriter(
@@ -65,7 +69,57 @@ public final class Seed {
         delete.write(PositionDelete.<Record>create().set(hot.location(), 7));
       }
       table.newRowDelta().addDeletes(delete.toDeleteFile()).commit();
+      table.manageSnapshots().createTag("baseline", baseline)
+          .createBranch("inspection", baseline).setMinSnapshotsToKeep("inspection", 2)
+          .setMaxRefAgeMs("baseline", 86_400_000L).commit();
       System.out.println("Seeded 20,032 rows in two partitions with a V2 position delete");
+    }
+  }
+
+  // Deliberately reference nonexistent Parquet objects. Both Spark and Probe must
+  // be able to inspect these metadata-only tables without opening the data files.
+  private static void seedMetadataFixtures(RESTCatalog catalog, Schema schema, PartitionSpec spec) {
+    var evolved = TableIdentifier.of("smoke", "metadata_evolved");
+    if (!catalog.tableExists(evolved)) {
+      var table = catalog.createTable(evolved, schema, spec,
+          "s3://probe-iceberg-smoke/smoke/metadata_evolved", Map.of("format-version", "2"));
+      table.newAppend().appendFile(DataFiles.builder(table.spec())
+          .withPath(table.location() + "/old.parquet").withFormat(FileFormat.PARQUET)
+          .withPartitionPath("region=hot").withRecordCount(10).withFileSizeInBytes(1200).build()).commit();
+      table.updateSpec().addField("id").commit();
+      table.newAppend().appendFile(DataFiles.builder(table.spec())
+          .withPath(table.location() + "/new.parquet").withFormat(FileFormat.PARQUET)
+          .withPartitionPath("region=hot/id=42").withRecordCount(4).withFileSizeInBytes(400).build()).commit();
+      table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(table.spec()).ofEqualityDeletes(1)
+          .withPath(table.location() + "/equality-delete.parquet").withFormat(FileFormat.PARQUET)
+          .withPartitionPath("region=hot/id=42").withRecordCount(1).withFileSizeInBytes(80).build()).commit();
+    }
+    var unpartitioned = TableIdentifier.of("smoke", "metadata_unpartitioned");
+    if (!catalog.tableExists(unpartitioned)) {
+      var table = catalog.createTable(unpartitioned, schema, PartitionSpec.unpartitioned(),
+          "s3://probe-iceberg-smoke/smoke/metadata_unpartitioned", Map.of("format-version", "2"));
+      table.newAppend().appendFile(DataFiles.builder(table.spec())
+          .withPath(table.location() + "/metadata-only.parquet").withFormat(FileFormat.PARQUET)
+          .withRecordCount(7).withFileSizeInBytes(700).build()).commit();
+    }
+    var empty = TableIdentifier.of("smoke", "metadata_empty");
+    if (!catalog.tableExists(empty)) {
+      catalog.createTable(empty, schema, spec,
+          "s3://probe-iceberg-smoke/smoke/metadata_empty", Map.of("format-version", "2"));
+    }
+    var many = TableIdentifier.of("smoke", "metadata_many");
+    if (!catalog.tableExists(many)) {
+      var table = catalog.createTable(many, schema, PartitionSpec.unpartitioned(),
+          "s3://probe-iceberg-smoke/smoke/metadata_many", Map.of("format-version", "2"));
+      for (int manifest = 0; manifest < 2; manifest++) {
+        var append = table.newFastAppend();
+        for (int file = 0; file < 150; file++) {
+          append.appendFile(DataFiles.builder(table.spec())
+              .withPath(table.location() + "/" + manifest + "-" + file + ".parquet")
+              .withFormat(FileFormat.PARQUET).withRecordCount(1).withFileSizeInBytes(100).build());
+        }
+        append.commit();
+      }
     }
   }
 
